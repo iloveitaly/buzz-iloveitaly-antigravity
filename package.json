@@ -1,0 +1,26 @@
+{
+  "name": "buzz-iloveitaly-antigravity",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
+    "build": "tsc --noEmit && vite build",
+    "test": "vite build && node --test test/*.test.ts",
+    "test:contract": "node --test test/build-contract.test.ts",
+    "test:live": "vite build && LIVE_AGY_TEST=1 node --test test/live-agy.test.ts",
+    "sign": "buzzodz plugin sign .",
+    "buzz:install": "buzzodz plugin install . && buzzodz plugin enable com.iloveitaly.antigravity",
+    "buzz:reload": "pnpm run build && buzzodz plugin reload com.iloveitaly.antigravity",
+    "buzz:list": "buzzodz plugin list"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "@types/react": "^19.3.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.8"
+  }
+}

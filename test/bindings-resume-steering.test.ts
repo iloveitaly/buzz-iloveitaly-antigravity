@@ -1,0 +1,1181 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import type { AntigravityConfig } from "../src/config.ts";
+import { FakeRpcError } from "./helpers/fake-acp-peer.ts";
+import {
+  createFakeAgentHandle,
+  createFakeBuzzContext,
+  createFakeDelivery,
+} from "./helpers/fake-buzz-ctx.ts";
+import { loadPlugin } from "./helpers/load-plugin.ts";
+
+type StoredBinding = {
+  sessionId: string;
+  workspace: string;
+  cursor: string;
+  updatedAt: number;
+};
+
+const STORAGE_PREFIX = "com.iloveitaly.antigravity.sessions.v1:";
+
+function readBindings(
+  storageData: Map<string, string>,
+  agentKey: string,
+): Record<string, StoredBinding> {
+  const raw = storageData.get(`${STORAGE_PREFIX}${agentKey}`);
+  assert.ok(raw, `expected persisted bindings for ${agentKey}`);
+  return JSON.parse(raw) as Record<string, StoredBinding>;
+}
+
+describe("Persistent Conversation Bindings, Resume & Mid-Turn Steering", () => {
+  it("persists Conversation Bindings per agent for thread and channel scopes, skips persistence on pre-handoff failure, and enforces a 200-entry LRU cap", async () => {
+    const plugin = await loadPlugin();
+    let failSessionNew = false;
+
+    const harness = createFakeBuzzContext({
+      homeDir: "/Users/alice",
+      onSpawn: () => ({
+        handlers: {
+          "session/new": (_params, _req, peer) => {
+            if (failSessionNew) {
+              throw new FakeRpcError(-32603, "Transient startup failure");
+            }
+            const id = `sess-${peer.requests.filter((r) => r.method === "session/new").length}`;
+            return {
+              sessionId: id,
+              configOptions: [
+                {
+                  id: "mode",
+                  currentValue: "auto",
+                  options: [{ value: "auto", name: "Auto" }],
+                },
+              ],
+            };
+          },
+        },
+      }),
+    });
+
+    try {
+      await plugin.apply(harness.ctx);
+      const agentType = harness.getRegisteredType<AntigravityConfig>("antigravity");
+
+      const threadTurn = createFakeDelivery<AntigravityConfig>(
+        {
+          ...agentType.defaults().config,
+          workspace: "~/repo",
+          scope: "thread",
+        },
+        { channelId: "chan-alpha", rootId: "root-1", eventId: "evt-1", content: "Thread hello" },
+      );
+      await agentType.run!(threadTurn.delivery);
+      assert.deepEqual(await threadTurn.workingPromises[0], { ok: true });
+
+      let saved = readBindings(harness.storageData, "agent-1");
+      assert.ok(saved["chan-alpha/root-1"], "thread binding must be keyed by channel/root");
+      assert.equal(saved["chan-alpha/root-1"].sessionId, "sess-1");
+      assert.equal(saved["chan-alpha/root-1"].workspace, "/Users/alice/repo");
+      assert.equal(saved["chan-alpha/root-1"].cursor, "cursor-1");
+      assert.equal(typeof saved["chan-alpha/root-1"].updatedAt, "number");
+
+      const channelTurn = createFakeDelivery<AntigravityConfig>(
+        {
+          ...agentType.defaults().config,
+          workspace: "~/repo",
+          scope: "channel",
+        },
+        { channelId: "chan-beta", rootId: "root-ignored", eventId: "evt-2", content: "Channel hello" },
+      );
+      await agentType.run!(channelTurn.delivery);
+      assert.deepEqual(await channelTurn.workingPromises[0], { ok: true });
+
+      saved = readBindings(harness.storageData, "agent-1");
+      assert.ok(saved["chan-beta"], "channel binding must be keyed by channelId");
+      assert.equal(saved["chan-beta"].sessionId, "sess-2");
+      assert.equal(saved["chan-beta"].cursor, "cursor-2");
+
+      failSessionNew = true;
+      const failedTurn = createFakeDelivery<AntigravityConfig>(
+        {
+          ...agentType.defaults().config,
+          workspace: "~/repo",
+          scope: "thread",
+        },
+        { channelId: "chan-fail", rootId: "root-fail", eventId: "evt-fail", content: "Will fail" },
+      );
+      await assert.rejects(() => Promise.resolve(agentType.run!(failedTurn.delivery)), /Transient startup failure/);
+      assert.equal(harness.restoredPrompts.length, 1);
+
+      saved = readBindings(harness.storageData, "agent-1");
+      assert.equal(saved["chan-fail/root-fail"], undefined, "pre-handoff failure must not persist a binding");
+      failSessionNew = false;
+
+      const lruAgent = createFakeAgentHandle({ key: "agent-lru" });
+      const seedBindings: Record<string, StoredBinding> = {};
+      for (let i = 1; i <= 199; i++) {
+        seedBindings[`chan-lru/r-${i}`] = {
+          sessionId: `seed-sess-${i}`,
+          workspace: "/Users/alice/repo",
+          cursor: `seed-cursor-${i}`,
+          updatedAt: 1_000 + i,
+        };
+      }
+      harness.storageData.set(`${STORAGE_PREFIX}agent-lru`, JSON.stringify(seedBindings));
+
+      const d200 = createFakeDelivery<AntigravityConfig>(
+        { ...agentType.defaults().config, workspace: "~/repo", scope: "thread" },
+        { agent: lruAgent, channelId: "chan-lru", rootId: "r-200", eventId: "e-200", content: "msg 200" },
+      );
+      await agentType.run!(d200.delivery);
+      assert.deepEqual(await d200.workingPromises[0], { ok: true });
+
+      const touchR1 = createFakeDelivery<AntigravityConfig>(
+        { ...agentType.defaults().config, workspace: "~/repo", scope: "thread" },
+        { agent: lruAgent, channelId: "chan-lru", rootId: "r-1", eventId: "e-r1-refresh", content: "refresh r1" },
+      );
+      await agentType.run!(touchR1.delivery);
+      assert.deepEqual(await touchR1.workingPromises[0], { ok: true });
+
+      for (const n of [201, 202]) {
+        const dn = createFakeDelivery<AntigravityConfig>(
+          { ...agentType.defaults().config, workspace: "~/repo", scope: "thread" },
+          { agent: lruAgent, channelId: "chan-lru", rootId: `r-${n}`, eventId: `e-${n}`, content: `msg ${n}` },
+        );
+        await agentType.run!(dn.delivery);
+        assert.deepEqual(await dn.workingPromises[0], { ok: true });
+      }
+
+      const lruSaved = readBindings(harness.storageData, "agent-lru");
+      const keys = Object.keys(lruSaved);
+      assert.equal(keys.length, 200, "bindings per agent must be capped at 200 entries");
+      assert.ok(lruSaved["chan-lru/r-1"], "recently used r-1 must not be evicted");
+      assert.equal(lruSaved["chan-lru/r-2"], undefined, "LRU entry r-2 must be evicted");
+      assert.equal(lruSaved["chan-lru/r-3"], undefined, "LRU entry r-3 must be evicted");
+      assert.ok(lruSaved["chan-lru/r-4"], "r-4 must remain");
+      assert.ok(lruSaved["chan-lru/r-201"], "new entry r-201 must remain");
+      assert.ok(lruSaved["chan-lru/r-202"], "new entry r-202 must remain");
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  it("resumes saved Conversation Bindings via session/resume with saved cursor and fresh system prompt, falling back to session/load with replay suppression when session/resume is unsupported", async () => {
+    const plugin = await loadPlugin();
+
+    const harness = createFakeBuzzContext({
+      homeDir: "/Users/alice",
+    });
+
+    try {
+      await plugin.apply(harness.ctx);
+      const agentType = harness.getRegisteredType<AntigravityConfig>("antigravity");
+
+      const t1 = createFakeDelivery<AntigravityConfig>(
+        {
+          ...agentType.defaults().config,
+          workspace: "~/work",
+          instructions: "ALPHA_RULE",
+          scope: "thread",
+        },
+        { channelId: "chan-1", rootId: "thread-9", eventId: "e1", content: "First message" },
+      );
+      await agentType.run!(t1.delivery);
+      assert.deepEqual(await t1.workingPromises[0], { ok: true });
+
+      const t2 = createFakeDelivery<AntigravityConfig>(
+        {
+          ...agentType.defaults().config,
+          workspace: "~/work",
+          instructions: "BETA_RULE",
+          scope: "thread",
+        },
+        { channelId: "chan-1", rootId: "thread-9", eventId: "e2", content: "Follow-up message" },
+      );
+      await agentType.run!(t2.delivery);
+      assert.deepEqual(await t2.workingPromises[0], { ok: true });
+
+      const peer = harness.spawns[0].peer;
+      const resumeReqs = peer.requests.filter((r) => r.method === "session/resume");
+      const newReqs = peer.requests.filter((r) => r.method === "session/new");
+      const loadReqs = peer.requests.filter((r) => r.method === "session/load");
+
+      assert.equal(newReqs.length, 1, "only Turn 1 should call session/new");
+      assert.equal(resumeReqs.length, 1, "Turn 2 must reopen via session/resume");
+      assert.equal(loadReqs.length, 0, "session/load must not be called when session/resume succeeds");
+
+      assert.equal(resumeReqs[0].params?.sessionId, "fake-session-1");
+      assert.equal(resumeReqs[0].params?.cwd, "/Users/alice/work");
+      const resumeMcp = resumeReqs[0].params?.mcpServers as Array<Record<string, unknown>>;
+      assert.equal(resumeMcp.length, 1);
+      assert.equal(resumeMcp[0].url, harness.mcpServers[1].url, "session/resume must attach fresh per-turn MCP server");
+      const resumeMeta = resumeReqs[0].params?._meta as {
+        antigravity?: { systemPrompt?: { append?: string } };
+      };
+      assert.match(
+        resumeMeta?.antigravity?.systemPrompt?.append ?? "",
+        /BETA_RULE/,
+        "session/resume must carry freshly built system prompt",
+      );
+
+      const promptReqs = peer.requests.filter((r) => r.method === "session/prompt");
+      assert.equal(promptReqs.length, 2);
+      const secondPromptBlocks = promptReqs[1].params?.prompt as Array<{ text: string }>;
+      assert.equal(
+        secondPromptBlocks[0].text,
+        "[since cursor-1] Follow-up message",
+        "Turn 2 must pass saved cursor to kit.turnPrompt",
+      );
+
+      const saved = readBindings(harness.storageData, "agent-1");
+      assert.equal(saved["chan-1/thread-9"].sessionId, "fake-session-1");
+      assert.equal(saved["chan-1/thread-9"].cursor, "cursor-2");
+    } finally {
+      await harness.dispose();
+    }
+
+    for (const mode of ["missing-capability", "method-not-found"] as const) {
+      const loadHarness = createFakeBuzzContext({
+        homeDir: "/Users/alice",
+        initialStorage: {
+          [`${STORAGE_PREFIX}agent-1`]: JSON.stringify({
+            "chan-2/root-2": {
+              sessionId: "existing-sess-42",
+              workspace: "/Users/alice/work",
+              cursor: "saved-cursor-41",
+              updatedAt: 5_000,
+            },
+          }),
+        },
+        onSpawn: () => ({
+          knownSessions: ["existing-sess-42"],
+          autoInitializeCapabilities:
+            mode === "missing-capability"
+              ? {
+                  loadSession: true,
+                  sessionCapabilities: { close: {}, load: {} },
+                }
+              : undefined,
+          handlers: {
+            ...(mode === "method-not-found"
+              ? {
+                  "session/resume": () => {
+                    throw new FakeRpcError(-32601, "Method not found: session/resume");
+                  },
+                }
+              : {}),
+            "session/load": (params, _req, peer) => {
+              const sid = String(params.sessionId);
+              peer.emitSessionUpdate(sid, {
+                sessionUpdate: "agent_thought_chunk",
+                content: { type: "text", text: "Old thought" },
+              });
+              peer.emitSessionUpdate(sid, {
+                sessionUpdate: "tool_call",
+                name: "read_file",
+                status: "in_progress",
+                rawInput: { file_path: "/old/file.ts" },
+              });
+              peer.emitSessionUpdate(sid, {
+                sessionUpdate: "session_info_update",
+                title: "Stale Historical Title",
+              });
+              peer.emitSessionUpdate(sid, {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "HISTORICAL REPLAY TEXT " },
+              });
+              return {
+                sessionId: sid,
+                configOptions: [
+                  {
+                    id: "mode",
+                    currentValue: "auto",
+                    options: [{ value: "auto", name: "Auto" }],
+                  },
+                ],
+              };
+            },
+            "session/prompt": (params, _req, peer) => {
+              const sid = String(params.sessionId);
+              peer.emitSessionUpdate(sid, {
+                sessionUpdate: "session_info_update",
+                title: "Fresh Turn Title",
+              });
+              peer.emitSessionUpdate(sid, {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "Fresh answer" },
+              });
+              return { stopReason: "end_turn" };
+            },
+          },
+        }),
+      });
+
+      try {
+        await plugin.apply(loadHarness.ctx);
+        const loadType = loadHarness.getRegisteredType<AntigravityConfig>("antigravity");
+
+        const tracker = createFakeDelivery<AntigravityConfig>(
+          { ...loadType.defaults().config, workspace: "~/work", scope: "thread" },
+          { channelId: "chan-2", rootId: "root-2", eventId: "e-next", content: "Continue please" },
+        );
+        await loadType.run!(tracker.delivery);
+        assert.deepEqual(await tracker.workingPromises[0], { ok: true });
+
+        const peer = loadHarness.spawns[0].peer;
+        const resumeCalls = peer.requests.filter((r) => r.method === "session/resume");
+        const loadCalls = peer.requests.filter((r) => r.method === "session/load");
+        const newCalls = peer.requests.filter((r) => r.method === "session/new");
+
+        assert.equal(resumeCalls.length, mode === "missing-capability" ? 0 : 1);
+        assert.equal(loadCalls.length, 1, `must fall back to session/load (${mode})`);
+        assert.equal(loadCalls[0].params?.sessionId, "existing-sess-42");
+        assert.equal(newCalls.length, 0);
+
+        assert.deepEqual(tracker.steps, [{ tool: "writing reply", target: undefined }]);
+        assert.deepEqual(tracker.namedTitles, ["Fresh Turn Title"]);
+        assert.equal(loadHarness.replies.length, 1);
+        assert.equal(loadHarness.replies[0].text, "Fresh answer");
+      } finally {
+        await loadHarness.dispose();
+      }
+    }
+  });
+
+  it("recovers transparently from stale sessions (-32603 on resume, -32002 on load) and workspace changes without stale cursor, while never swallowing -32000 auth errors", async () => {
+    const plugin = await loadPlugin();
+
+    const staleResumeHarness = createFakeBuzzContext({
+      homeDir: "/Users/alice",
+      initialStorage: {
+        [`${STORAGE_PREFIX}agent-1`]: JSON.stringify({
+          "chan-s/root-s": {
+            sessionId: "deleted-session-uuid",
+            workspace: "/Users/alice/work",
+            cursor: "stale-cursor-1",
+            updatedAt: 2_000,
+          },
+        }),
+      },
+    });
+
+    try {
+      await plugin.apply(staleResumeHarness.ctx);
+      const agentType = staleResumeHarness.getRegisteredType<AntigravityConfig>("antigravity");
+
+      const tracker = createFakeDelivery<AntigravityConfig>(
+        { ...agentType.defaults().config, workspace: "~/work", scope: "thread" },
+        { channelId: "chan-s", rootId: "root-s", eventId: "e-s", content: "Recover me" },
+      );
+      await agentType.run!(tracker.delivery);
+      assert.deepEqual(await tracker.workingPromises[0], { ok: true });
+
+      const peer = staleResumeHarness.spawns[0].peer;
+      const methods = peer.requests.map((r) => r.method);
+      assert.ok(methods.includes("session/resume"), "must attempt session/resume first");
+      assert.ok(methods.includes("session/new"), "must fall back to session/new on -32603");
+      assert.equal(
+        methods.includes("session/load"),
+        false,
+        "must not fall back to session/load for a missing session -32603",
+      );
+
+      assert.equal(staleResumeHarness.restoredPrompts.length, 1);
+      assert.equal(staleResumeHarness.restoredPrompts[0], "chan-s/root-s:cursor-1");
+
+      const promptReq = peer.requests.find((r) => r.method === "session/prompt")!;
+      const promptText = (promptReq.params?.prompt as Array<{ text: string }>)[0].text;
+      assert.equal(promptText, "Recover me", "fresh session/new must NOT use stale cursor prefix");
+
+      const saved = readBindings(staleResumeHarness.storageData, "agent-1");
+      assert.equal(saved["chan-s/root-s"].sessionId, "fake-session-1");
+      assert.equal(saved["chan-s/root-s"].cursor, "cursor-2");
+    } finally {
+      await staleResumeHarness.dispose();
+    }
+
+    const staleLoadHarness = createFakeBuzzContext({
+      homeDir: "/Users/alice",
+      initialStorage: {
+        [`${STORAGE_PREFIX}agent-1`]: JSON.stringify({
+          "chan-l/root-l": {
+            sessionId: "gone-load-session",
+            workspace: "/Users/alice/work",
+            cursor: "stale-cursor-load",
+            updatedAt: 2_000,
+          },
+        }),
+      },
+      onSpawn: () => ({
+        autoInitializeCapabilities: {
+          loadSession: true,
+          sessionCapabilities: { close: {}, load: {} },
+        },
+      }),
+    });
+
+    try {
+      await plugin.apply(staleLoadHarness.ctx);
+      const agentType = staleLoadHarness.getRegisteredType<AntigravityConfig>("antigravity");
+
+      const tracker = createFakeDelivery<AntigravityConfig>(
+        { ...agentType.defaults().config, workspace: "~/work", scope: "thread" },
+        { channelId: "chan-l", rootId: "root-l", eventId: "e-l", content: "Recover load" },
+      );
+      await agentType.run!(tracker.delivery);
+      assert.deepEqual(await tracker.workingPromises[0], { ok: true });
+
+      const peer = staleLoadHarness.spawns[0].peer;
+      assert.equal(peer.requests.filter((r) => r.method === "session/load").length, 1);
+      assert.equal(peer.requests.filter((r) => r.method === "session/new").length, 1);
+      assert.equal(staleLoadHarness.restoredPrompts.length, 1);
+
+      const promptReq = peer.requests.find((r) => r.method === "session/prompt")!;
+      const promptText = (promptReq.params?.prompt as Array<{ text: string }>)[0].text;
+      assert.equal(promptText, "Recover load");
+
+      const saved = readBindings(staleLoadHarness.storageData, "agent-1");
+      assert.equal(saved["chan-l/root-l"].sessionId, "fake-session-1");
+    } finally {
+      await staleLoadHarness.dispose();
+    }
+
+    const wsHarness = createFakeBuzzContext({
+      homeDir: "/Users/alice",
+      initialStorage: {
+        [`${STORAGE_PREFIX}agent-1`]: JSON.stringify({
+          "chan-w/root-w": {
+            sessionId: "old-ws-session",
+            workspace: "/Users/alice/old-repo",
+            cursor: "old-ws-cursor",
+            updatedAt: 2_000,
+          },
+        }),
+      },
+      onSpawn: () => ({
+        knownSessions: ["old-ws-session"],
+      }),
+    });
+
+    try {
+      await plugin.apply(wsHarness.ctx);
+      const agentType = wsHarness.getRegisteredType<AntigravityConfig>("antigravity");
+
+      const tracker = createFakeDelivery<AntigravityConfig>(
+        { ...agentType.defaults().config, workspace: "~/new-repo", scope: "thread" },
+        { channelId: "chan-w", rootId: "root-w", eventId: "e-w", content: "New workspace prompt" },
+      );
+      await agentType.run!(tracker.delivery);
+      assert.deepEqual(await tracker.workingPromises[0], { ok: true });
+
+      const peer = wsHarness.spawns[0].peer;
+      assert.equal(peer.requests.filter((r) => r.method === "session/resume").length, 0);
+      assert.equal(peer.requests.filter((r) => r.method === "session/new").length, 1);
+      assert.equal(wsHarness.restoredPrompts.length, 0);
+
+      const promptReq = peer.requests.find((r) => r.method === "session/prompt")!;
+      const promptText = (promptReq.params?.prompt as Array<{ text: string }>)[0].text;
+      assert.equal(promptText, "New workspace prompt");
+
+      const saved = readBindings(wsHarness.storageData, "agent-1");
+      assert.equal(saved["chan-w/root-w"].sessionId, "fake-session-1");
+      assert.equal(saved["chan-w/root-w"].workspace, "/Users/alice/new-repo");
+    } finally {
+      await wsHarness.dispose();
+    }
+
+    const authHarness = createFakeBuzzContext({
+      homeDir: "/Users/alice",
+      initialStorage: {
+        [`${STORAGE_PREFIX}agent-1`]: JSON.stringify({
+          "chan-a/root-a": {
+            sessionId: "auth-session-1",
+            workspace: "/Users/alice/work",
+            cursor: "auth-cursor-1",
+            updatedAt: 2_000,
+          },
+        }),
+      },
+      onSpawn: () => ({
+        handlers: {
+          "session/resume": () => {
+            throw new FakeRpcError(-32000, "Authentication required");
+          },
+        },
+      }),
+    });
+
+    try {
+      await plugin.apply(authHarness.ctx);
+      const agentType = authHarness.getRegisteredType<AntigravityConfig>("antigravity");
+
+      const tracker = createFakeDelivery<AntigravityConfig>(
+        { ...agentType.defaults().config, workspace: "~/work", scope: "thread" },
+        { channelId: "chan-a", rootId: "root-a", eventId: "e-a", content: "Need auth" },
+      );
+      await assert.rejects(
+        () => Promise.resolve(agentType.run!(tracker.delivery)),
+        /Authentication required/i,
+      );
+
+      const peer = authHarness.spawns[0].peer;
+      assert.equal(peer.requests.filter((r) => r.method === "session/new").length, 0, "must NOT fall back to session/new on -32000");
+      assert.equal(authHarness.restoredPrompts.length, 1);
+      assert.equal(authHarness.mcpServers[0].closed, true);
+
+      const saved = readBindings(authHarness.storageData, "agent-1");
+      assert.equal(saved["chan-a/root-a"].sessionId, "auth-session-1");
+      assert.equal(saved["chan-a/root-a"].cursor, "auth-cursor-1");
+    } finally {
+      await authHarness.dispose();
+    }
+  });
+
+  it("steers an active Turn via concurrent session/prompt when resolved (model, effort, runtime flags) match, keeping session open until all prompts settle", async () => {
+    const plugin = await loadPlugin();
+    const promptResolvers: Array<(val: unknown) => void> = [];
+    const promptSessions: string[] = [];
+
+    const harness = createFakeBuzzContext({
+      homeDir: "/Users/alice",
+      onSpawn: () => ({
+        handlers: {
+          "session/prompt": (params) => {
+            promptSessions.push(String(params.sessionId));
+            return new Promise((resolve) => {
+              promptResolvers.push(resolve);
+            });
+          },
+        },
+      }),
+    });
+
+    try {
+      await plugin.apply(harness.ctx);
+      const agentType = harness.getRegisteredType<AntigravityConfig>("antigravity");
+
+      const cfg: AntigravityConfig = {
+        ...agentType.defaults().config,
+        workspace: "~/work",
+        scope: "thread",
+        model: "gemini-4-neon",
+        effort: "high",
+      };
+
+      const d1 = createFakeDelivery<AntigravityConfig>(cfg, {
+        channelId: "chan-steer",
+        rootId: "root-steer",
+        eventId: "e1",
+        content: "Start task A",
+      });
+      await agentType.run!(d1.delivery);
+      assert.equal(promptResolvers.length, 1);
+
+      const peer = harness.spawns[0].peer;
+      peer.emitSessionUpdate("fake-session-1", {
+        sessionUpdate: "agent_thought_chunk",
+        content: { type: "text", text: "Thinking about A" },
+      });
+      assert.deepEqual(d1.steps, [{ tool: "thinking", target: undefined }]);
+
+      const d2 = createFakeDelivery<AntigravityConfig>(
+        { ...cfg, model: "", effort: "" },
+        {
+          channelId: "chan-steer",
+          rootId: "root-steer",
+          eventId: "e2",
+          content: "Actually pivot to B",
+          model: "gemini-4-neon",
+          effort: "high",
+        },
+      );
+      await agentType.run!(d2.delivery);
+
+      assert.deepEqual(d2.acknowledgedCalls, [{ steering: true }]);
+      assert.equal(d1.supersededCount, 1, "earlier receipt must be superseded");
+      assert.equal(d2.acceptedCount, 1);
+      assert.equal(d2.workingPromises.length, 1);
+
+      assert.equal(promptResolvers.length, 2);
+      assert.deepEqual(promptSessions, ["fake-session-1", "fake-session-1"]);
+      assert.equal(harness.mcpServers.length, 1);
+      assert.equal(harness.mcpServers[0].closed, false);
+      assert.equal(peer.requests.filter((r) => r.method === "session/new").length, 1);
+      assert.equal(peer.requests.filter((r) => r.method === "session/close").length, 0);
+
+      const promptReqs = peer.requests.filter((r) => r.method === "session/prompt");
+      assert.equal(
+        (promptReqs[1].params?.prompt as Array<{ text: string }>)[0].text,
+        "[since cursor-1] Actually pivot to B",
+      );
+
+      d1.abortController.abort();
+      assert.equal(
+        peer.notifications.filter((n) => n.method === "session/cancel").length,
+        0,
+        "superseded delivery abort must not cancel active steered session",
+      );
+
+      peer.emitSessionUpdate("fake-session-1", {
+        sessionUpdate: "tool_call",
+        name: "write_file",
+        status: "in_progress",
+        rawInput: { file_path: "/Users/alice/work/b.ts" },
+      });
+      assert.deepEqual(d2.steps, [{ tool: "write_file", target: "b.ts" }]);
+
+      promptResolvers[0]({ stopReason: "end_turn" });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(harness.mcpServers[0].closed, false, "MCP must stay open while steer prompt is in flight");
+      assert.equal(peer.requests.filter((r) => r.method === "session/close").length, 0);
+
+      peer.emitSessionUpdate("fake-session-1", {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Completed pivoted task B" },
+      });
+      promptResolvers[1]({ stopReason: "end_turn" });
+
+      assert.deepEqual(await d2.workingPromises[0], { ok: true });
+      assert.deepEqual(await d1.workingPromises[0], { ok: true });
+
+      assert.equal(harness.replies.length, 1);
+      assert.equal(harness.replies[0].text, "Completed pivoted task B");
+      assert.equal(harness.mcpServers[0].closed, true);
+      assert.equal(peer.requests.filter((r) => r.method === "session/close").length, 1);
+
+      const saved = readBindings(harness.storageData, "agent-1");
+      assert.equal(saved["chan-steer/root-steer"].sessionId, "fake-session-1");
+      assert.equal(saved["chan-steer/root-steer"].cursor, "cursor-2");
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  it("queues a follow-up delivery behind the active Turn when resolved model or effort differs, then resumes with the new settings", async () => {
+    const plugin = await loadPlugin();
+    const promptResolvers: Array<(val: unknown) => void> = [];
+    const promptTexts: string[] = [];
+
+    const harness = createFakeBuzzContext({
+      homeDir: "/Users/alice",
+      onSpawn: () => ({
+        handlers: {
+          "session/prompt": (params, _req, peer) => {
+            const sid = String(params.sessionId);
+            const text = (params.prompt as Array<{ text: string }>)[0]?.text ?? "";
+            promptTexts.push(text);
+            return new Promise((resolve) => {
+              promptResolvers.push((val) => {
+                peer.emitSessionUpdate(sid, {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: `Reply ${promptTexts.length}` },
+                });
+                resolve(val);
+              });
+            });
+          },
+        },
+      }),
+    });
+
+    try {
+      await plugin.apply(harness.ctx);
+      const agentType = harness.getRegisteredType<AntigravityConfig>("antigravity");
+
+      const baseCfg: AntigravityConfig = {
+        ...agentType.defaults().config,
+        workspace: "~/work",
+        scope: "thread",
+        model: "gemini-4-neon",
+        effort: "high",
+      };
+
+      const d1 = createFakeDelivery<AntigravityConfig>(baseCfg, {
+        channelId: "chan-q",
+        rootId: "root-q",
+        eventId: "e1",
+        content: "Turn 1 work",
+      });
+      await agentType.run!(d1.delivery);
+      assert.equal(promptResolvers.length, 1);
+
+      const d2 = createFakeDelivery<AntigravityConfig>(baseCfg, {
+        channelId: "chan-q",
+        rootId: "root-q",
+        eventId: "e2",
+        content: "Turn 2 with flash low",
+        model: "gemini-3.8-flash",
+        effort: "low",
+      });
+      await agentType.run!(d2.delivery);
+
+      const d3 = createFakeDelivery<AntigravityConfig>(baseCfg, {
+        channelId: "chan-q",
+        rootId: "root-q",
+        eventId: "e3",
+        content: "Turn 3 with flash medium",
+        model: "gemini-3.8-flash",
+        effort: "medium",
+      });
+      await agentType.run!(d3.delivery);
+
+      const peer = harness.spawns[0].peer;
+      assert.equal(d1.supersededCount, 0, "queued delivery must not supersede active Turn");
+      assert.deepEqual(d2.acknowledgedCalls, [undefined], "queued delivery must not pass steering: true");
+      assert.equal(d2.workingPromises.length, 1);
+      assert.equal(d2.acceptedCount, 0, "queued delivery must not accept before Turn 1 finishes");
+      assert.equal(promptResolvers.length, 1, "no second session/prompt until Turn 1 finishes");
+      assert.equal(peer.requests.filter((r) => r.method === "session/resume").length, 0);
+
+      promptResolvers[0]({ stopReason: "end_turn" });
+      assert.deepEqual(await d1.workingPromises[0], { ok: true });
+
+      await peer.waitForRequest("session/prompt", (req) => {
+        const blocks = req.params?.prompt as Array<{ text: string }> | undefined;
+        return Boolean(blocks?.[0]?.text.includes("Turn 2 with flash low"));
+      });
+
+      assert.equal(d2.acceptedCount, 1);
+      assert.equal(d3.acceptedCount, 0, "Turn 3 must wait for Turn 2");
+      assert.equal(peer.requests.filter((r) => r.method === "session/resume").length, 1);
+      assert.equal(promptTexts[1], "[since cursor-1] Turn 2 with flash low");
+
+      promptResolvers[1]({ stopReason: "end_turn" });
+      assert.deepEqual(await d2.workingPromises[0], { ok: true });
+
+      await peer.waitForRequest("session/prompt", (req) => {
+        const blocks = req.params?.prompt as Array<{ text: string }> | undefined;
+        return Boolean(blocks?.[0]?.text.includes("Turn 3 with flash medium"));
+      });
+
+      assert.equal(d3.acceptedCount, 1);
+      assert.equal(promptTexts[2], "[since cursor-2] Turn 3 with flash medium");
+
+      promptResolvers[2]({ stopReason: "end_turn" });
+      assert.deepEqual(await d3.workingPromises[0], { ok: true });
+
+      const configReqs = peer.requests
+        .filter((r) => r.method === "session/set_config_option")
+        .map((r) => ({ configId: r.params?.configId, value: r.params?.value }));
+      assert.ok(
+        configReqs.some((c) => c.configId === "model" && c.value === "gemini-3.8-flash"),
+        "Turn 2 must switch model to gemini-3.8-flash",
+      );
+      assert.ok(
+        configReqs.some((c) => c.configId === "thought_level" && c.value === "low"),
+        "Turn 2 must switch thought_level to low",
+      );
+      assert.ok(
+        configReqs.some((c) => c.configId === "thought_level" && c.value === "medium"),
+        "Turn 3 must switch thought_level to medium",
+      );
+
+      const saved = readBindings(harness.storageData, "agent-1");
+      assert.equal(saved["chan-q/root-q"].cursor, "cursor-3");
+      assert.equal(harness.mcpServers.every((m) => m.closed), true);
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  it("isolates concurrent conversations on the same agent so pre-handoff failure in one restores only its cursor without disrupting other active Turns", async () => {
+    const plugin = await loadPlugin();
+    let newCallCount = 0;
+    const promptResolvers = new Map<string, (val: unknown) => void>();
+
+    const harness = createFakeBuzzContext({
+      homeDir: "/Users/alice",
+      onSpawn: () => ({
+        handlers: {
+          "session/new": () => {
+            newCallCount += 1;
+            if (newCallCount === 2) {
+              throw new FakeRpcError(-32603, "Session B startup failed");
+            }
+            const id = `concurrent-sess-${newCallCount}`;
+            return {
+              sessionId: id,
+              configOptions: [
+                {
+                  id: "mode",
+                  currentValue: "auto",
+                  options: [{ value: "auto", name: "Auto" }],
+                },
+              ],
+            };
+          },
+          "session/prompt": (params, _req, peer) => {
+            const sid = String(params.sessionId);
+            return new Promise((resolve) => {
+              promptResolvers.set(sid, (val) => {
+                peer.emitSessionUpdate(sid, {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: `Done ${sid}` },
+                });
+                resolve(val);
+              });
+            });
+          },
+        },
+      }),
+    });
+
+    try {
+      await plugin.apply(harness.ctx);
+      const agentType = harness.getRegisteredType<AntigravityConfig>("antigravity");
+      const cfg: AntigravityConfig = {
+        ...agentType.defaults().config,
+        workspace: "~/work",
+        scope: "thread",
+      };
+
+      const convA = createFakeDelivery<AntigravityConfig>(cfg, {
+        channelId: "chan-iso",
+        rootId: "thread-A",
+        eventId: "e-a",
+        content: "Work on A",
+      });
+      await agentType.run!(convA.delivery);
+      assert.ok(promptResolvers.has("concurrent-sess-1"));
+      assert.equal(harness.spawns.length, 1);
+
+      const convB = createFakeDelivery<AntigravityConfig>(cfg, {
+        channelId: "chan-iso",
+        rootId: "thread-B",
+        eventId: "e-b",
+        content: "Work on B",
+      });
+      await assert.rejects(
+        () => Promise.resolve(agentType.run!(convB.delivery)),
+        /Session B startup failed/,
+      );
+
+      assert.deepEqual(harness.restoredPrompts, ["chan-iso/thread-B:cursor-2"]);
+      assert.equal(harness.mcpServers.length, 2);
+      assert.equal(harness.mcpServers[0].closed, false, "Conversation A MCP server must remain open");
+      assert.equal(harness.mcpServers[1].closed, true, "Conversation B MCP server must be closed");
+      assert.equal(harness.spawns[0].peer.killed, false, "shared front process must remain alive");
+
+      const convC = createFakeDelivery<AntigravityConfig>(cfg, {
+        channelId: "chan-iso",
+        rootId: "thread-C",
+        eventId: "e-c",
+        content: "Work on C",
+      });
+      await agentType.run!(convC.delivery);
+      assert.ok(promptResolvers.has("concurrent-sess-3"));
+      assert.equal(harness.spawns.length, 1, "all concurrent conversations share the warm front process");
+
+      promptResolvers.get("concurrent-sess-1")!({ stopReason: "end_turn" });
+      promptResolvers.get("concurrent-sess-3")!({ stopReason: "end_turn" });
+
+      const [resA, resC] = await Promise.all([
+        convA.workingPromises[0],
+        convC.workingPromises[0],
+      ]);
+      assert.deepEqual(resA, { ok: true });
+      assert.deepEqual(resC, { ok: true });
+
+      const saved = readBindings(harness.storageData, "agent-1");
+      assert.equal(saved["chan-iso/thread-A"].sessionId, "concurrent-sess-1");
+      assert.equal(saved["chan-iso/thread-B"], undefined, "failed B must not be saved");
+      assert.equal(saved["chan-iso/thread-C"].sessionId, "concurrent-sess-3");
+      assert.equal(harness.mcpServers.every((m) => m.closed), true);
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  it("reports active ('Working') and saved ('Idle') conversations via sessions.list and sessions.subscribe read-only without spawning processes", async () => {
+    const plugin = await loadPlugin();
+    let finishPrompt!: (val: unknown) => void;
+
+    const harness = createFakeBuzzContext({
+      homeDir: "/Users/alice",
+      initialStorage: {
+        [`${STORAGE_PREFIX}agent-1`]: JSON.stringify({
+          "chan-1/root-old": {
+            sessionId: "saved-sess-old",
+            workspace: "/Users/alice/work",
+            cursor: "c-old",
+            updatedAt: 10_000,
+          },
+          "chan-general": {
+            sessionId: "saved-sess-chan",
+            workspace: "/Users/alice/work",
+            cursor: "c-chan",
+            updatedAt: 20_000,
+          },
+        }),
+      },
+      onSpawn: () => ({
+        knownSessions: ["saved-sess-old", "saved-sess-chan"],
+        handlers: {
+          "session/prompt": () =>
+            new Promise((resolve) => {
+              finishPrompt = resolve;
+            }),
+        },
+      }),
+    });
+
+    try {
+      await plugin.apply(harness.ctx);
+      const agentType = harness.getRegisteredType<AntigravityConfig>("antigravity");
+      assert.ok(agentType.sessions, "Harness must expose sessions");
+
+      const initialList = agentType.sessions.list("agent-1");
+      assert.equal(harness.spawns.length, 0, "sessions.list must never spawn processes");
+      assert.equal(harness.runCommandCalls.length, 0, "sessions.list must never run commands");
+      assert.deepEqual(initialList, [
+        { channelId: "chan-general", at: 20_000, status: "Idle" },
+        { channelId: "chan-1", root: "root-old", at: 10_000, status: "Idle" },
+      ]);
+      assert.deepEqual(agentType.sessions.list("unknown-agent"), []);
+
+      let notifications = 0;
+      const unsubscribe = agentType.sessions.subscribe(() => {
+        notifications += 1;
+      });
+
+      const d1 = createFakeDelivery<AntigravityConfig>(
+        { ...agentType.defaults().config, workspace: "~/work", scope: "thread" },
+        { channelId: "chan-1", rootId: "root-old", eventId: "e-resume", content: "Wake up" },
+      );
+      await agentType.run!(d1.delivery);
+
+      const notificationsWhileWorking = notifications;
+      assert.ok(notificationsWhileWorking >= 1, "starting a Turn must notify sessions.subscribe");
+
+      const activeList = agentType.sessions.list("agent-1");
+      assert.equal(activeList.length, 2, "resumed active conversation must not be duplicated");
+      const workingEntry = activeList.find(
+        (s) => s.channelId === "chan-1" && s.root === "root-old",
+      );
+      const idleEntry = activeList.find((s) => s.channelId === "chan-general");
+      assert.equal(workingEntry?.status, "Working");
+      assert.equal(idleEntry?.status, "Idle");
+
+      finishPrompt({ stopReason: "end_turn" });
+      assert.deepEqual(await d1.workingPromises[0], { ok: true });
+      assert.ok(
+        notifications > notificationsWhileWorking,
+        "completing a Turn must notify sessions.subscribe",
+      );
+
+      const postList = agentType.sessions.list("agent-1");
+      assert.equal(postList.length, 2);
+      assert.equal(
+        postList.find((s) => s.channelId === "chan-1" && s.root === "root-old")?.status,
+        "Idle",
+      );
+
+      const countAtUnsub = notifications;
+      unsubscribe();
+      await agentType.retire!("agent-1");
+      assert.equal(notifications, countAtUnsub, "unsubscribed listener must not fire");
+      assert.deepEqual(agentType.sessions.list("agent-1"), []);
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  it("handles aborted queued deliveries and non-current steer deliveries without disrupting the active Turn", async () => {
+    const plugin = await loadPlugin();
+    let finishTurn1!: (val: unknown) => void;
+    let promptCount = 0;
+    let makeNonCurrentOnTurnPrompt: (() => void) | undefined;
+
+    const harness = createFakeBuzzContext({
+      homeDir: "/Users/alice",
+      onSpawn: () => ({
+        handlers: {
+          "session/prompt": () => {
+            promptCount += 1;
+            return new Promise((resolve) => {
+              finishTurn1 = resolve;
+            });
+          },
+        },
+      }),
+    });
+
+    const origTurnPrompt = harness.ctx.agents.harness.turnPrompt;
+    (harness.ctx.agents as { harness: unknown }).harness = {
+      ...harness.ctx.agents.harness,
+      turnPrompt: async (d: never, conv: never, opts?: never) => {
+        const p = await origTurnPrompt(d, conv, opts);
+        makeNonCurrentOnTurnPrompt?.();
+        return p;
+      },
+    };
+
+    try {
+      await plugin.apply(harness.ctx);
+      const agentType = harness.getRegisteredType<AntigravityConfig>("antigravity");
+      const cfg: AntigravityConfig = {
+        ...agentType.defaults().config,
+        workspace: "~/work",
+        scope: "thread",
+        model: "gemini-4-neon",
+        effort: "high",
+      };
+
+      const d1 = createFakeDelivery<AntigravityConfig>(cfg, {
+        channelId: "chan-edge",
+        rootId: "root-edge",
+        eventId: "e1",
+        content: "Active turn",
+      });
+      await agentType.run!(d1.delivery);
+
+      const nonCurrentSteer = createFakeDelivery<AntigravityConfig>(cfg, {
+        channelId: "chan-edge",
+        rootId: "root-edge",
+        eventId: "e-stale-steer",
+        content: "Stale steer",
+      });
+      makeNonCurrentOnTurnPrompt = () => {
+        nonCurrentSteer.setCurrent(false);
+        makeNonCurrentOnTurnPrompt = undefined;
+      };
+      await agentType.run!(nonCurrentSteer.delivery);
+      assert.equal(nonCurrentSteer.ignoredRefusals.length, 1);
+      assert.equal(d1.supersededCount, 0, "non-current steer must not supersede active Turn");
+      assert.equal(promptCount, 1);
+      assert.equal(harness.restoredPrompts.length, 1);
+
+      const queuedAborted = createFakeDelivery<AntigravityConfig>(cfg, {
+        channelId: "chan-edge",
+        rootId: "root-edge",
+        eventId: "e-q-abort",
+        content: "Cancelled while queued",
+        model: "gemini-3.8-flash",
+      });
+      await agentType.run!(queuedAborted.delivery);
+      queuedAborted.abortController.abort();
+      assert.deepEqual(await queuedAborted.workingPromises[0], { ok: true, stopped: true });
+
+      finishTurn1({ stopReason: "end_turn" });
+      assert.deepEqual(await d1.workingPromises[0], { ok: true });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(promptCount, 1, "aborted queued delivery must never send session/prompt");
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  it("resets accumulated assistantText on mid-turn steer so stale pre-steer text is never double-posted via kit.reply", async () => {
+    const plugin = await loadPlugin();
+    const promptResolvers: Array<(val: unknown) => void> = [];
+
+    const harness = createFakeBuzzContext({
+      homeDir: "/Users/alice",
+      onSpawn: () => ({
+        handlers: {
+          "session/prompt": () =>
+            new Promise((resolve) => {
+              promptResolvers.push(resolve);
+            }),
+        },
+      }),
+    });
+
+    try {
+      await plugin.apply(harness.ctx);
+      const agentType = harness.getRegisteredType<AntigravityConfig>("antigravity");
+      const cfg: AntigravityConfig = {
+        ...agentType.defaults().config,
+        workspace: "~/work",
+        scope: "thread",
+        model: "gemini-4-neon",
+        effort: "high",
+      };
+
+      const d1 = createFakeDelivery<AntigravityConfig>(cfg, {
+        channelId: "chan-steer-reset",
+        rootId: "root-reset-1",
+        eventId: "e-r1",
+        content: "Answer via Buzz send",
+      });
+      await agentType.run!(d1.delivery);
+      assert.equal(promptResolvers.length, 1);
+
+      const peer = harness.spawns[0].peer;
+      peer.emitSessionUpdate("fake-session-1", {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Stale pre-steer answer already posted" },
+      });
+
+      const mcpUrl = harness.mcpServers[0].url;
+      await harness.invokeMcp(mcpUrl, {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "send", arguments: { text: "Stale pre-steer answer already posted" } },
+      });
+
+      const d2 = createFakeDelivery<AntigravityConfig>(cfg, {
+        channelId: "chan-steer-reset",
+        rootId: "root-reset-1",
+        eventId: "e-r2",
+        content: "Never mind, nothing else needed",
+      });
+      await agentType.run!(d2.delivery);
+      assert.equal(promptResolvers.length, 2);
+
+      promptResolvers[0]({ stopReason: "end_turn" });
+      promptResolvers[1]({ stopReason: "end_turn" });
+
+      assert.deepEqual(await d2.workingPromises[0], { ok: true });
+      assert.deepEqual(await d1.workingPromises[0], { ok: true });
+      assert.equal(
+        harness.replies.length,
+        0,
+        "kit.reply must NOT double-post stale pre-steer assistant text from Prompt 1",
+      );
+
+      promptResolvers.length = 0;
+      const d3 = createFakeDelivery<AntigravityConfig>(cfg, {
+        channelId: "chan-steer-reset",
+        rootId: "root-reset-2",
+        eventId: "e-r3",
+        content: "First attempt",
+      });
+      await agentType.run!(d3.delivery);
+      assert.equal(promptResolvers.length, 1);
+
+      const session2 = (
+        peer.requests
+          .filter((r) => r.method === "session/prompt")
+          .at(-1)?.params?.sessionId as string
+      );
+      peer.emitSessionUpdate(session2, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "OLD_TEXT_DO_NOT_INCLUDE" },
+      });
+
+      const d4 = createFakeDelivery<AntigravityConfig>(cfg, {
+        channelId: "chan-steer-reset",
+        rootId: "root-reset-2",
+        eventId: "e-r4",
+        content: "Pivot to fresh answer",
+      });
+      await agentType.run!(d4.delivery);
+      assert.equal(promptResolvers.length, 2);
+
+      promptResolvers[0]({ stopReason: "end_turn" });
+      peer.emitSessionUpdate(session2, {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Fresh post-steer reply" },
+      });
+      promptResolvers[1]({ stopReason: "end_turn" });
+
+      assert.deepEqual(await d4.workingPromises[0], { ok: true });
+      assert.deepEqual(await d3.workingPromises[0], { ok: true });
+      assert.equal(harness.replies.length, 1);
+      assert.equal(harness.replies[0].text, "Fresh post-steer reply");
+    } finally {
+      await harness.dispose();
+    }
+  });
+});

@@ -1,0 +1,811 @@
+// Vendored type-only @buzz/author contract extracted from block/buzz-app/main
+// (corresponding to @buzz/author 0.0.0-preview.2 / Buzz Desktop 1.0.6+).
+// Runtime capabilities come from the injected Cordis `ctx`; never import
+// `@buzz/author` or `react` at runtime.
+
+declare module "@buzz/author" {
+  export type ReactNamespace = typeof import("react");
+  export type ReactNode = import("react").ReactNode;
+  export type ReactElement = import("react").ReactElement;
+  export type ComponentType<P = {}> = import("react").ComponentType<P>;
+
+  // ---------------------------------------------------------------------------
+  // Manifest & Plugin Module (src/plugins/api.ts)
+  // ---------------------------------------------------------------------------
+
+  export type HostCommand = Readonly<{
+    id: string;
+    program: string;
+    args: readonly string[];
+    /** Opt-in UTF-8 stdin bound, at most 65536 bytes; absent means no input. */
+    maxInputBytes?: number;
+    /** Maximum UTF-8 stdout bytes; defaults to 4096, bounded at 1048576. */
+    maxOutputBytes?: number;
+    artifact?: Readonly<{
+      path: string;
+      sha256: string;
+      siblings?: readonly Readonly<{ name: string; sha256: string }>[];
+    }>;
+  }>;
+
+  export type HostProcessSpec = Readonly<{
+    id: string;
+    program: string;
+    args?: readonly string[];
+    /** Run the copy the app ships, never one on PATH. */
+    bundled?: boolean;
+    artifact?: Readonly<{
+      path: string;
+      sha256: string;
+      siblings?: readonly Readonly<{ name: string; sha256: string }>[];
+    }>;
+  }>;
+
+  export type HostCapabilities = Readonly<{
+    agentHooks?: readonly string[];
+    agentExecution?: readonly string[];
+    agentPromptSections?: readonly string[];
+    commands?: readonly HostCommand[];
+    networkOrigins?: readonly string[];
+    federatedIdentity?: Readonly<{
+      authority: string;
+      operations: readonly Readonly<{
+        method: "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE";
+        path: string;
+      }>[];
+    }>;
+    processes?: readonly HostProcessSpec[];
+    mcp?: boolean;
+    files?: boolean;
+    managedFiles?: boolean;
+    publicImages?: boolean;
+    publicPages?: boolean;
+  }>;
+
+  export type PluginManifest = Readonly<{
+    id: string;
+    name: string;
+    apiVersion: 1;
+    description?: string;
+    updates?: Readonly<{ defaultEnabled: boolean }>;
+    discovery?: Readonly<{
+      category?: string;
+      tags?: readonly string[];
+    }>;
+    host?: HostCapabilities;
+  }>;
+
+  export type PluginInject =
+    | readonly string[]
+    | Readonly<{
+        required?: readonly string[];
+        optional?: readonly string[];
+      }>
+    | Readonly<Record<string, boolean | Readonly<{ required?: boolean }>>>;
+
+  export type PluginModule = {
+    inject?: PluginInject;
+    apply: (ctx: Context) => void | Promise<void>;
+  };
+
+  // ---------------------------------------------------------------------------
+  // Host Service (src/features/host/service.ts)
+  // ---------------------------------------------------------------------------
+
+  export type HostRequest = Readonly<{
+    url: string;
+    method?: "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE";
+    headers?: Readonly<Record<string, string>>;
+    body?: string;
+    timeoutMs?: number;
+  }>;
+
+  export type HostResponse = Readonly<{
+    status: number;
+    headers: Readonly<Record<string, string>>;
+    body: string;
+  }>;
+
+  export type ProcessProtection = Readonly<{
+    readOnlyPaths: readonly string[];
+    hiddenPaths: readonly string[];
+  }>;
+
+  export type HostProcessOptions = Readonly<{
+    /** Follow the arguments the manifest declares. */
+    args?: readonly string[];
+    /** An absolute directory or one under home written `~/…`; created if missing. */
+    cwd?: string;
+    /** Added to the app's environment; `null` removes a variable. */
+    env?: Readonly<Record<string, string | null>>;
+    mcp?: Pick<HostMcpServer, "url" | "headers">;
+    protection?: ProcessProtection;
+    agentCredential?: boolean;
+    protectedAgent?: Readonly<{ pubkey: string; relay: string }>;
+    secrets?: readonly "anthropic-api-key"[];
+    onStdout?(data: string): void;
+    onStderr?(data: string): void;
+  }>;
+
+  export type HostProcess = Readonly<{
+    write(data: string): Promise<void>;
+    writeStream?(data: AsyncIterable<string>): Promise<void>;
+    end(data?: string): Promise<void>;
+    kill(): Promise<void>;
+    actAs?(agent: Readonly<{ pubkey: string; relay: string }>): Promise<void>;
+    toolCredential?(
+      agent: Readonly<{ pubkey: string; relay: string }>,
+    ): Promise<string | undefined>;
+    exited: Promise<number | null>;
+  }>;
+
+  /** Answers one JSON-RPC message an agent sent: with the JSON-RPC response,
+   * or `undefined` for a notification, which needs none. */
+  export type McpHandler = (message: unknown) => Promise<unknown>;
+
+  /** A loopback MCP server (Streamable HTTP) whose messages the plugin answers. */
+  export type HostMcpServer = Readonly<{
+    /** `http://127.0.0.1:<port>/mcp` */
+    url: string;
+    headers: readonly Readonly<{ name: string; value: string }>[];
+    close(): Promise<void>;
+    closed: Promise<void>;
+  }>;
+
+  /** ACP HTTP MCP server descriptor passed in `session/new` / `session/resume`. */
+  export type McpServer = Readonly<{
+    type: "http";
+    name: string;
+    url: string;
+    headers: HostMcpServer["headers"];
+  }>;
+
+  export type HostMcpOptions = Readonly<{ sharedSession?: boolean }>;
+
+  export interface Host {
+    runCommand(id: string, input?: string): Promise<string | null>;
+    spawn?: (id: string, options?: HostProcessOptions) => Promise<HostProcess>;
+    serveMcp?: (
+      handler: McpHandler,
+      options?: HostMcpOptions,
+    ) => Promise<HostMcpServer>;
+    readFile?: (
+      path: string,
+      options?: Readonly<{ cwd?: string }>,
+    ) => Promise<Uint8Array>;
+    resolveDirectory?: (
+      path: string,
+      options?: Readonly<{ create?: boolean }>,
+    ) => Promise<string>;
+    request(input: HostRequest): Promise<HostResponse>;
+    writeClipboardText?: (text: string) => Promise<void>;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Plugin UI Primitives (src/features/plugin-ui/contract.ts)
+  // ---------------------------------------------------------------------------
+
+  export type PluginButtonProps = Readonly<{
+    children?: ReactNode;
+    variant?: "prominent" | "subtle" | "ghost" | "destructive" | undefined;
+    size?: "sm" | "md" | undefined;
+    loading?: boolean | undefined;
+    disabled?: boolean | undefined;
+    type?: "button" | "submit" | "reset" | undefined;
+    form?: string | undefined;
+    onClick?: (() => void) | undefined;
+    title?: string | undefined;
+    "aria-label"?: string | undefined;
+  }>;
+
+  export type PluginInputProps = Readonly<{
+    value?: string | undefined;
+    defaultValue?: string | undefined;
+    onValueChange?: ((value: string) => void) | undefined;
+    type?: "text" | "password" | undefined;
+    placeholder?: string | undefined;
+    name?: string | undefined;
+    id?: string | undefined;
+    disabled?: boolean | undefined;
+    readOnly?: boolean | undefined;
+    maxLength?: number | undefined;
+    "aria-label"?: string | undefined;
+  }>;
+
+  export type PluginFieldProps = Readonly<{
+    label: ReactNode;
+    description?: ReactNode;
+    error?: ReactNode;
+    optional?: boolean | undefined;
+    children?: ReactNode;
+  }>;
+
+  export type PluginSwitchProps = Readonly<
+    {
+      checked?: boolean | undefined;
+      defaultChecked?: boolean | undefined;
+      onCheckedChange?: ((checked: boolean) => void) | undefined;
+      disabled?: boolean | undefined;
+      name?: string | undefined;
+      id?: string | undefined;
+    } & (
+      | { label: string; "aria-label"?: undefined }
+      | { label?: undefined; "aria-label": string }
+    )
+  >;
+
+  export type PluginDialogProps = Readonly<{
+    open: boolean;
+    onOpenChange: (open: boolean) => void;
+    title: ReactNode;
+    description?: ReactNode;
+    children?: ReactNode;
+    actions?: ReactNode;
+    size?: "compact" | "default" | undefined;
+    dismissOnOutsideClick?: boolean | undefined;
+    preventClose?: boolean | undefined;
+  }>;
+
+  export type PluginMenuItem = Readonly<{
+    label: string;
+    onSelect: () => void;
+    tone?: "default" | "destructive" | undefined;
+    disabled?: boolean | undefined;
+  }>;
+
+  export type PluginMenuProps = Readonly<
+    {
+      items: readonly PluginMenuItem[];
+      icon?: ReactElement | undefined;
+      disabled?: boolean | undefined;
+      align?: "start" | "end" | undefined;
+    } & (
+      | { label: string; "aria-label"?: string | undefined }
+      | { label?: undefined; "aria-label": string }
+    )
+  >;
+
+  export type PluginUi = Readonly<{
+    Button: (props: PluginButtonProps) => ReactElement;
+    Input: (props: PluginInputProps) => ReactElement;
+    Field: (props: PluginFieldProps) => ReactElement;
+    Switch: (props: PluginSwitchProps) => ReactElement;
+    Dialog: (props: PluginDialogProps) => ReactElement;
+    Menu?: ((props: PluginMenuProps) => ReactElement) | undefined;
+  }>;
+
+  // ---------------------------------------------------------------------------
+  // Agent Storage, Config Sync, Carry & Transcript
+  // ---------------------------------------------------------------------------
+
+  export type AgentKey = string;
+
+  export type AgentStore = Readonly<{
+    keys(): readonly string[];
+    get(key: string): string | null;
+    read(key: string): Promise<string | null>;
+    scan(prefix: string): Promise<Record<string, string>>;
+    set(key: string, value: string | null): Promise<void>;
+    add(key: string, value: string): Promise<string>;
+  }>;
+
+  export type SettingRule = "string" | readonly string[];
+  export type SettingsSchema = Readonly<Record<string, SettingRule>>;
+
+  export type SessionScope = "thread" | "channel" | "community";
+  export type HarnessScope = "thread" | "channel";
+
+  export type Carry = Readonly<{
+    instructions?: string;
+    workspace?: string;
+    sessionScope?: SessionScope;
+  }>;
+
+  export type PromptSection = Readonly<{ tag: string; body: string }>;
+
+  export type ToolDiff = { path: string; oldText?: string; newText: string };
+
+  export type ToolItem = {
+    id: string;
+    at: number;
+    type: "tool";
+    toolCallId: string;
+    title: string;
+    kind: string;
+    status: string;
+    input: string;
+    output: string;
+    diffs: ToolDiff[];
+    paths: string[];
+    completedAt?: number;
+    truncated: boolean;
+    permission?: { options: string[]; outcome?: string };
+    children?: TranscriptItem[];
+  };
+
+  export type TranscriptItem =
+    | { id: string; at: number; type: "system"; sections: PromptSection[] }
+    | {
+        id: string;
+        at: number;
+        type: "prompt";
+        text: string;
+        author?: string;
+        authorPubkey?: string;
+        sections: PromptSection[];
+        steer: boolean;
+      }
+    | {
+        id: string;
+        at: number;
+        type: "message" | "thought";
+        text: string;
+        messageId?: string;
+        posted?: boolean;
+      }
+    | ToolItem
+    | {
+        id: string;
+        at: number;
+        type: "plan";
+        entries: { content: string; status: string }[];
+      }
+    | { id: string; at: number; type: "status"; text: string };
+
+  export type TranscriptTurn = {
+    turnId: string;
+    channelId: string | null;
+    threadRootId: string | null | undefined;
+    source?: string;
+    triggeringEventIds: string[];
+    sessionId?: string;
+    newSession: boolean;
+    continued?: boolean;
+    config: string[];
+    startedAt: number;
+    endedAt?: number;
+    outcome?: string;
+    error?: string;
+    stopReason?: string;
+    context?: { used: number; size: number };
+    partial: boolean;
+    items: TranscriptItem[];
+  };
+
+  export type Transcript = Readonly<{
+    turns: readonly TranscriptTurn[];
+  }>;
+
+  export type TranscriptProps<T extends Transcript = Transcript> = {
+    agent: AgentViewProps["agent"];
+    read: (signal: AbortSignal) => Promise<T | undefined>;
+    readLatest?: (
+      signal: AbortSignal,
+      held: readonly TranscriptTurn[],
+    ) => Promise<readonly TranscriptTurn[] | undefined>;
+    readKey: string;
+    readAgain?: string;
+    onRefreshRequested?: () => void;
+    working: boolean;
+    refreshWhileWorking?: boolean;
+    reading: string;
+    missing: ReactNode;
+    failed: string;
+    notes?: (transcript: T) => ReactNode;
+  };
+
+  // ---------------------------------------------------------------------------
+  // Harness Kit (src/features/agent-harness/kit.ts)
+  // ---------------------------------------------------------------------------
+
+  export type HarnessConversation = Readonly<{
+    key: string;
+    channel: string;
+    root?: string;
+    sourceRoot?: string;
+    topLevel: boolean;
+    where: string;
+  }>;
+
+  export type HarnessPrompt = Readonly<{
+    text: string;
+    cursor: string;
+    restore(): void;
+  }>;
+
+  export type HarnessKit = Readonly<{
+    conversation(
+      delivery: Delivery,
+      scope: HarnessScope,
+    ): Promise<HarnessConversation | undefined>;
+    systemPrompt(
+      delivery: Delivery,
+      options: Readonly<{
+        scope: HarnessScope;
+        cwd: string;
+        instructions: string;
+        tools?: boolean;
+        conversation?: HarnessConversation;
+      }>,
+    ): Promise<string>;
+    turnPrompt(
+      delivery: Delivery,
+      conversation: HarnessConversation,
+      options?: Readonly<{ cursor?: string }>,
+    ): Promise<HarnessPrompt>;
+    standalonePrompt(agent: AgentHandle, text: string): string;
+    tools(
+      agent: AgentHandle,
+      conversation?: HarnessConversation,
+      options?: Readonly<{ read?(path: string): Promise<Uint8Array> }>,
+    ): McpHandler;
+    reply(
+      agent: AgentHandle,
+      conversation: HarnessConversation,
+      text: string,
+      options?: Readonly<{ notifyOwner?: boolean }>,
+    ): Promise<void>;
+  }>;
+
+  // ---------------------------------------------------------------------------
+  // Agents Service & AgentType (src/features/agents/service.ts)
+  // ---------------------------------------------------------------------------
+
+  export type RelayEvent = Readonly<{
+    id: string;
+    pubkey: string;
+    created_at: number;
+    kind: number;
+    tags: readonly (readonly string[])[];
+    content: string;
+    sig: string;
+  }>;
+
+  export type AgentPlace = "here" | "hosted" | "elsewhere";
+
+  export type Agent<Config = unknown> = Readonly<{
+    key: AgentKey;
+    pubkey: string;
+    name: string;
+    picture?: string;
+    type: string;
+    owner: string;
+    relay: string;
+    place: AgentPlace;
+    unfinished?: true;
+    archiveUnchecked?: true;
+    deleting?: true;
+    protection?: unknown;
+    protectionRevision?: number;
+    executionBinding?: unknown;
+    attention: Readonly<Record<string, unknown>>;
+    skipped: Readonly<Record<string, unknown>>;
+    timers: Readonly<Record<string, unknown>>;
+    attentionEnabled: boolean;
+    config: Config;
+    configBase?: unknown;
+    configProblem?: string;
+  }>;
+
+  export type AgentSettingsHost = Readonly<{
+    typeControl?: (dirty: boolean, action?: ReactNode) => ReactNode;
+    pendingSave?: (config?: unknown) => Promise<void>;
+    proposedModelOrEffort?: boolean;
+    proposedVoice?: boolean;
+  }>;
+
+  export type AgentConversation = Readonly<{
+    channelId: string;
+    rootId?: string;
+  }>;
+
+  export type TranscriptRequest = Readonly<{ opening: number; done(): void }>;
+
+  export type AgentViewProps<Config = unknown> = {
+    agent: Agent<Config>;
+    conversation?: AgentConversation;
+    initialTranscript?: TranscriptRequest;
+    close?: () => void;
+    openConversation?: (channelId: string, threadRootId?: string) => void;
+    save(config: Config, options?: { base: unknown }): Promise<void>;
+    settingsHost?: AgentSettingsHost;
+    settingsSection?: "identity" | "runtime";
+    settingsContent?: ReactNode;
+  };
+
+  export type TabProps<Config = unknown> = AgentViewProps<Config>;
+
+  export type AgentCreateProps<Config = unknown> = {
+    agent?: Agent<Config>;
+    openSettings?: () => void;
+    modelAppearance?: "glass-ghost" | "inverted";
+    onReadyChange?: (ready: boolean) => void;
+    showEffort?: boolean;
+    config: Config;
+    onChange(config: Config, options?: { suggested?: boolean }): void;
+    disabled: boolean;
+  };
+
+  export type CreateProps<Config = unknown> = AgentCreateProps<Config>;
+
+  export type AgentTab<Config = unknown> = Readonly<{
+    id: string;
+    title: string;
+    role?: "settings" | "activity";
+    splitSettings?: boolean;
+    reconcilesConfig?: boolean;
+    component: ComponentType<AgentViewProps<Config>>;
+  }>;
+
+  export type AgentSession = Readonly<{
+    channelId: string;
+    root?: string;
+    community?: true;
+    at?: number;
+    status?: string;
+  }>;
+
+  export type SessionInfo = AgentSession;
+
+  export type AgentSessions = Readonly<{
+    list(agent: AgentKey): readonly AgentSession[];
+    ready?(agent: AgentKey, conversation: string): Promise<void>;
+    history?(agent: Agent, conversation: string): Promise<boolean>;
+    subscribe(listener: () => void): () => void;
+  }>;
+
+  export type AgentHandle = Readonly<{
+    key: AgentKey;
+    protection?: unknown;
+    pubkey: string;
+    relay: string;
+    name: string;
+    owner: string;
+    publish(
+      event: Readonly<{
+        kind: number;
+        content: string;
+        tags: readonly (readonly string[])[];
+      }>,
+      check?: () => void,
+      options?: unknown,
+    ): Promise<RelayEvent>;
+    query(filters: readonly object[]): Promise<RelayEvent[]>;
+    effectiveEdit(id: string, channel: string): Promise<RelayEvent>;
+    searchProfiles(
+      query: string,
+      limit: number,
+    ): Promise<RelayEvent[] | undefined>;
+    upload(data: string, mime: string): Promise<unknown>;
+    media(url: string): Promise<unknown>;
+    gitAuth(owner: string, repo: string): Promise<unknown>;
+    remember(
+      slug: string,
+      body: string | null,
+      after: number,
+    ): Promise<RelayEvent>;
+    notes?(channelId: string, root?: string): readonly string[];
+    restoreNotes?(
+      channelId: string,
+      notes: readonly string[],
+      root?: string,
+    ): void;
+    promptSections?(channelId?: string, root?: string): unknown;
+    attention: unknown;
+  }>;
+
+  export type ConversationWake = Readonly<
+    {
+      channel: string;
+      root?: string;
+      topLevel?: true;
+      text: string;
+      id: string;
+      at: number;
+    } & (
+      | { type: "plugin"; plugin: string }
+      | { type: "plugin"; from: unknown }
+      | { type: "attention" }
+    )
+  >;
+
+  export type Trigger =
+    | Readonly<{ type: "mention"; event: RelayEvent; resumed?: true }>
+    | ConversationWake
+    | Readonly<{
+        type: "watch" | "catch-up" | "source" | "timer";
+        [key: string]: unknown;
+      }>;
+
+  export type StandaloneTurn<Config = unknown> = Readonly<{
+    delivery: Delivery<Config>;
+    key: string;
+    signal: AbortSignal;
+    prompt(): Promise<string | undefined>;
+  }>;
+
+  export type TurnResult = Readonly<{ ok: boolean; error?: string }>;
+
+  export type Delivery<Config = unknown> = Readonly<{
+    trigger: Trigger;
+    channelId?: string;
+    agent: AgentHandle;
+    config: Config;
+    revisions?: readonly string[];
+    synced?: Readonly<Record<string, string>>;
+    model?: string;
+    effort?: string;
+    team?: string;
+    signal: AbortSignal;
+    workingUntil(done: PromiseLike<unknown>): void;
+    step?(tool: string, target?: string): void;
+    ignored?(refusal?: unknown): void;
+    acknowledged?(input?: Readonly<{ steering?: true }>): void;
+    accepted?(): void;
+    superseded?(): void;
+    interruptible?(stop: () => Promise<void>): void;
+    named?(title: string): void;
+    wakeText?(): Promise<string | undefined>;
+    current(): boolean;
+  }>;
+
+  export type Effort = Readonly<{ id: string; label: string }>;
+
+  export type SessionAction = "compact" | "new";
+  export type SessionControlAction = SessionAction | "interrupt";
+
+  export type SessionPlace = Readonly<{
+    channelId: string;
+    root?: string;
+    community?: true;
+    isolated?: true;
+  }>;
+
+  export type SessionState = "idle" | "active" | "compacting" | "unavailable";
+
+  export type SessionControls<Config = unknown> = {
+    scope(agent: Agent<Config>): SessionScope;
+    state(agent: Agent<Config>, place: SessionPlace): SessionState;
+    run(
+      agent: Agent<Config>,
+      place: SessionPlace,
+      action: SessionControlAction,
+      reset?: (change: () => Promise<void>) => Promise<void>,
+    ): Promise<void>;
+    subscribe(listener: () => void): () => void;
+  };
+
+  export type AgentMigrationSetting = Readonly<{
+    id: string;
+    label: string;
+    isOverride: boolean;
+    unchangedKey?: string;
+  }>;
+
+  export type Model = Readonly<{
+    id: string;
+    label: string;
+    efforts: readonly Effort[];
+    effort?: string;
+  }>;
+
+  export type Models = Readonly<{
+    current: string;
+    models: readonly Model[];
+    sendDefaults?: boolean;
+  }>;
+
+  export type AgentProviderSnapshot = Readonly<{
+    readiness: "checking" | "ready" | "attention";
+    attentionLabel?: string | null;
+    attentionDescription?: string;
+    blocking?: boolean;
+  }>;
+
+  export type AgentProvider = Readonly<{
+    snapshot(): AgentProviderSnapshot;
+    subscribe(listener: () => void): () => void;
+    check(): void | Promise<void>;
+    attentionAction?: (() => void) | undefined;
+    DialogBody: ComponentType<{ onClose(): void }>;
+    DefaultControl?: ComponentType<{ onConfigure(): void }>;
+  }>;
+
+  export type AgentType<Config = unknown> = {
+    readonly supportsGuardedWake?: true;
+    id: string;
+    title: string;
+    description?: string;
+    icon?: ComponentType<{
+      size?: number | string;
+      "aria-hidden"?: boolean;
+      [key: string]: unknown;
+    }>;
+    defaults(): Readonly<{
+      config: Config;
+      attention?: Readonly<Record<string, unknown>>;
+    }>;
+    adopt?(carry: Carry, config: Config): Config;
+    carry?(config: Config): Carry;
+    describeMigration?(config: Config): readonly AgentMigrationSetting[];
+    migrationWarning?: string;
+    summary?(agent: Agent<Config>): string;
+    Peek?: ComponentType<{ agent: Agent<Config> }>;
+    Create?: ComponentType<AgentCreateProps<Config>>;
+    CreateModel?: ComponentType<AgentCreateProps<Config>>;
+    createModelReportsReadiness?: boolean;
+    CreateThinking?: ComponentType<AgentCreateProps<Config>>;
+    provider?: AgentProvider;
+    tabs?: readonly AgentTab<Config>[];
+    sessions?: AgentSessions;
+    models?(agent: Agent<Config>): Models | Promise<Models>;
+    sessionControls?: SessionControls<Config>;
+    syncedSettings?: Readonly<{
+      schema: SettingsSchema;
+      withSynced(
+        config: Config,
+        settings: Readonly<Record<string, string>>,
+      ): Config;
+    }>;
+    skillFolders?: readonly string[];
+    protectionUnavailable?: string;
+    retire?(key: string): Promise<void>;
+    run?(delivery: Delivery<Config>): void | Promise<void>;
+    runOnce?(turn: StandaloneTurn<Config>): Promise<TurnResult>;
+    readFile?(
+      agent: Agent<Config>,
+      path: string,
+      signal: AbortSignal,
+    ): Promise<Uint8Array>;
+    timeoutMs?: number;
+    resumes?: boolean;
+  };
+
+  export type AgentsSnapshot = Readonly<{
+    status: "unavailable" | "loading" | "ready" | "error";
+    agents: readonly Agent[];
+    running: readonly Agent[];
+    interrupted: readonly Agent[];
+    error?: string;
+  }>;
+
+  export type Agents = {
+    register<Config>(type: AgentType<Config>): void;
+    readonly harness: HarnessKit;
+    readonly ui?: Readonly<{
+      Transcript: <T extends Transcript = Transcript>(
+        props: TranscriptProps<T>,
+      ) => ReactElement;
+    }>;
+    readonly storage: AgentStore;
+    snapshot(): AgentsSnapshot;
+    subscribe(listener: () => void): () => void;
+    subscribeSteps(agent: AgentKey, listener: () => void): () => void;
+    find(pubkey: string): Agent | undefined;
+    handle(agent: AgentKey): AgentHandle | undefined;
+  };
+
+  // ---------------------------------------------------------------------------
+  // Cordis Context (augmented by Buzz host)
+  // ---------------------------------------------------------------------------
+
+  export interface Context {
+    react: ReactNamespace;
+    readonly pluginOwner?: Readonly<{
+      id: string;
+      revision: string;
+    }>;
+    host: Host;
+    agents: Agents;
+    /** Read with `ctx.reflect.get("ui")` so older hosts return `undefined`. */
+    ui?: PluginUi;
+    reflect: {
+      get<K extends keyof Context>(name: K): Context[K] | undefined;
+      get(name: string): unknown;
+    };
+    effect(
+      callback: () => void | (() => void | Promise<void>),
+      label?: string,
+    ): () => void;
+  }
+}

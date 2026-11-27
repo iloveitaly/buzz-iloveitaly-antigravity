@@ -1,0 +1,676 @@
+import type {
+  Agent,
+  AgentHandle,
+  AgentStore,
+  AgentType,
+  Context,
+  Delivery,
+  HarnessConversation,
+  HarnessKit,
+  HarnessPrompt,
+  HarnessScope,
+  Host,
+  HostMcpOptions,
+  HostMcpServer,
+  HostProcessOptions,
+  McpHandler,
+  PluginUi,
+  ReactElement,
+  ReactNamespace,
+  RelayEvent,
+  StandaloneTurn,
+  Transcript,
+  TranscriptProps,
+} from "@buzz/author";
+import { FakeAcpPeer, type FakeAcpPeerOptions } from "./fake-acp-peer.ts";
+
+export type FakeVNode = {
+  $$type: "fake-element";
+  type: unknown;
+  props: Record<string, unknown>;
+  children: unknown[];
+};
+
+export function createFakeReact(): ReactNamespace {
+  const createElement = (
+    type: unknown,
+    props: Record<string, unknown> | null,
+    ...children: unknown[]
+  ): FakeVNode => ({
+    $$type: "fake-element",
+    type,
+    props: props ?? {},
+    children,
+  });
+
+  const Fragment = Symbol.for("fake.react.fragment");
+
+  return {
+    createElement,
+    Fragment,
+    useState: <T,>(initial: T | (() => T)) => [
+      typeof initial === "function" ? (initial as () => T)() : initial,
+      () => {},
+    ],
+    useEffect: () => {},
+    useMemo: <T,>(factory: () => T) => factory(),
+    useCallback: <T,>(fn: T) => fn,
+    useRef: <T,>(current: T) => ({ current }),
+  } as unknown as ReactNamespace;
+}
+
+export function createFakePluginUi(react: ReactNamespace): PluginUi {
+  const mk =
+    (name: string) =>
+    (props: Record<string, unknown>): ReactElement =>
+      react.createElement(name, props) as unknown as ReactElement;
+
+  return {
+    Button: mk("PluginUi.Button"),
+    Input: mk("PluginUi.Input"),
+    Field: mk("PluginUi.Field"),
+    Switch: mk("PluginUi.Switch"),
+    Dialog: mk("PluginUi.Dialog"),
+    Menu: mk("PluginUi.Menu"),
+  };
+}
+
+export type FakeMcpServerRecord = {
+  url: string;
+  headers: readonly { name: string; value: string }[];
+  handler: McpHandler;
+  options?: HostMcpOptions;
+  closed: boolean;
+  server: HostMcpServer;
+};
+
+export type SpawnRecord = {
+  id: string;
+  options: HostProcessOptions;
+  peer: FakeAcpPeer;
+};
+
+export type ReadFileRecord = {
+  path: string;
+  options?: Readonly<{ cwd?: string }>;
+};
+
+export type ResolveDirectoryRecord = {
+  path: string;
+  options?: Readonly<{ create?: boolean }>;
+};
+
+export type ReplyRecord = {
+  agent: AgentHandle;
+  conversation: HarnessConversation;
+  text: string;
+  options?: Readonly<{ notifyOwner?: boolean }>;
+};
+
+export type FakeBuzzContextOptions = {
+  desktop?: boolean;
+  capabilities?: {
+    spawn?: boolean;
+    serveMcp?: boolean;
+    readFile?: boolean;
+    resolveDirectory?: boolean;
+    ui?: boolean;
+    transcriptUi?: boolean;
+  };
+  homeDir?: string;
+  files?: Record<string, string | Uint8Array>;
+  existingDirs?: readonly string[];
+  commands?: Record<string, string | null | ((input?: string) => string | null | Promise<string | null>)>;
+  onSpawn?: (id: string, options: HostProcessOptions) => FakeAcpPeer | FakeAcpPeerOptions;
+  harnessOverrides?: Partial<HarnessKit>;
+  mcpToolHandler?: McpHandler;
+  initialStorage?: Record<string, string>;
+  react?: ReactNamespace;
+  uiOverride?: Partial<PluginUi> | (() => unknown);
+};
+
+export type FakeBuzzHarness = {
+  ctx: Context;
+  registeredTypes: AgentType<unknown>[];
+  getRegisteredType<Config = unknown>(id?: string): AgentType<Config>;
+  storageData: Map<string, string>;
+  spawns: SpawnRecord[];
+  mcpServers: FakeMcpServerRecord[];
+  invokeMcp(url: string, message: unknown): Promise<unknown>;
+  readFileCalls: ReadFileRecord[];
+  resolveDirectoryCalls: ResolveDirectoryRecord[];
+  runCommandCalls: Array<{ id: string; input?: string }>;
+  replies: ReplyRecord[];
+  restoredPrompts: string[];
+  effects: Array<{ label?: string; cleanup: (() => void | Promise<void>) | undefined; disposed: boolean }>;
+  dispose(): Promise<void>;
+};
+
+export function createFakeBuzzContext(options: FakeBuzzContextOptions = {}): FakeBuzzHarness {
+  const isDesktop = options.desktop ?? true;
+  const caps = {
+    spawn: options.capabilities?.spawn ?? isDesktop,
+    serveMcp: options.capabilities?.serveMcp ?? isDesktop,
+    readFile: options.capabilities?.readFile ?? isDesktop,
+    resolveDirectory: options.capabilities?.resolveDirectory ?? isDesktop,
+    ui: options.capabilities?.ui ?? true,
+    transcriptUi: options.capabilities?.transcriptUi ?? true,
+  };
+
+  const homeDir = options.homeDir ?? "/Users/test";
+  const storageData = new Map<string, string>(Object.entries(options.initialStorage ?? {}));
+  let storageAddSeq = 1;
+
+  const storage: AgentStore = {
+    keys: () => Array.from(storageData.keys()),
+    get: (key) => storageData.get(key) ?? null,
+    read: async (key) => storageData.get(key) ?? null,
+    scan: async (prefix) => {
+      const out: Record<string, string> = {};
+      for (const [k, v] of storageData.entries()) {
+        if (k.startsWith(prefix)) out[k] = v;
+      }
+      return out;
+    },
+    set: async (key, value) => {
+      if (value === null) {
+        storageData.delete(key);
+      } else {
+        storageData.set(key, value);
+      }
+    },
+    add: async (key, value) => {
+      const fullKey = `${key}:${storageAddSeq++}`;
+      storageData.set(fullKey, value);
+      return fullKey;
+    },
+  };
+
+  const spawns: SpawnRecord[] = [];
+  const mcpServers: FakeMcpServerRecord[] = [];
+  const readFileCalls: ReadFileRecord[] = [];
+  const resolveDirectoryCalls: ResolveDirectoryRecord[] = [];
+  const runCommandCalls: Array<{ id: string; input?: string }> = [];
+  const replies: ReplyRecord[] = [];
+  const restoredPrompts: string[] = [];
+  const registeredTypes: AgentType<unknown>[] = [];
+  const effects: FakeBuzzHarness["effects"] = [];
+
+  const files = new Map<string, Uint8Array>();
+  const encoder = new TextEncoder();
+  for (const [filePath, contents] of Object.entries(options.files ?? {})) {
+    files.set(filePath, typeof contents === "string" ? encoder.encode(contents) : contents);
+  }
+
+  const existingDirs = options.existingDirs ? new Set(options.existingDirs) : undefined;
+
+  let nextMcpPort = 41_000;
+
+  const host: Host = {
+    runCommand: async (id, input) => {
+      runCommandCalls.push({ id, input });
+      const entry = options.commands?.[id];
+      if (typeof entry === "function") {
+        return await entry(input);
+      }
+      return entry ?? null;
+    },
+    request: async () => ({ status: 200, headers: {}, body: "" }),
+  };
+
+  if (caps.spawn) {
+    host.spawn = async (id, spawnOptions = {}) => {
+      const custom = options.onSpawn?.(id, spawnOptions);
+      const peer =
+        custom instanceof FakeAcpPeer
+          ? custom
+          : new FakeAcpPeer({
+              ...custom,
+              spawnId: id,
+              spawnOptions,
+            });
+      spawns.push({ id, options: spawnOptions, peer });
+      return peer;
+    };
+  }
+
+  if (caps.serveMcp) {
+    host.serveMcp = async (handler, mcpOptions) => {
+      const port = nextMcpPort++;
+      const url = `http://127.0.0.1:${port}/mcp`;
+      const headers = [{ name: "Authorization", value: `Bearer fake-mcp-token-${port}` }] as const;
+      let resolveClosed!: () => void;
+      const closedPromise = new Promise<void>((resolve) => {
+        resolveClosed = resolve;
+      });
+      const record: FakeMcpServerRecord = {
+        url,
+        headers,
+        handler,
+        options: mcpOptions,
+        closed: false,
+        server: {
+          url,
+          headers,
+          close: async () => {
+            if (!record.closed) {
+              record.closed = true;
+              resolveClosed();
+            }
+          },
+          closed: closedPromise,
+        },
+      };
+      mcpServers.push(record);
+      return record.server;
+    };
+  }
+
+  if (caps.readFile) {
+    host.readFile = async (filePath, readOptions) => {
+      readFileCalls.push({ path: filePath, options: readOptions });
+      const cwd = readOptions?.cwd;
+      const fullKey = cwd && !filePath.startsWith("/") ? `${cwd.replace(/\/$/, "")}/${filePath}` : filePath;
+      const found = files.get(fullKey) ?? files.get(filePath);
+      if (!found) {
+        throw new Error(`ENOENT: no such file: ${fullKey}`);
+      }
+      return found;
+    };
+  }
+
+  if (caps.resolveDirectory) {
+    host.resolveDirectory = async (dirPath, resolveOptions) => {
+      resolveDirectoryCalls.push({ path: dirPath, options: resolveOptions });
+      const expanded =
+        dirPath === "~"
+          ? homeDir
+          : dirPath.startsWith("~/")
+            ? `${homeDir}/${dirPath.slice(2)}`
+            : dirPath;
+      if (existingDirs && resolveOptions?.create === false && !existingDirs.has(expanded)) {
+        throw new Error(`ENOENT: no such directory: ${expanded}`);
+      }
+      if (existingDirs && resolveOptions?.create !== false) {
+        existingDirs.add(expanded);
+      }
+      return expanded;
+    };
+  }
+
+  const react = options.react ?? createFakeReact();
+  const pluginUi =
+    typeof options.uiOverride === "function"
+      ? undefined
+      : options.uiOverride !== undefined
+        ? (options.uiOverride as PluginUi)
+        : caps.ui
+          ? createFakePluginUi(react)
+          : undefined;
+
+  const defaultMcpHandler: McpHandler = async (message) => {
+    if (options.mcpToolHandler) {
+      return await options.mcpToolHandler(message);
+    }
+    const rpc = message as { id?: unknown; method?: string; params?: Record<string, unknown> };
+    if (rpc.id === undefined || rpc.id === null) return undefined;
+    if (rpc.method === "initialize") {
+      return {
+        jsonrpc: "2.0",
+        id: rpc.id,
+        result: { protocolVersion: "2025-11-25", capabilities: { tools: {} } },
+      };
+    }
+    if (rpc.method === "tools/list") {
+      return {
+        jsonrpc: "2.0",
+        id: rpc.id,
+        result: {
+          tools: [
+            { name: "send", description: "Send message" },
+            { name: "reply_in_subthread", description: "Reply in subthread" },
+            { name: "edit", description: "Edit message" },
+            { name: "react", description: "React to message" },
+            { name: "read", description: "Read channel" },
+          ],
+        },
+      };
+    }
+    if (rpc.method === "tools/call") {
+      return {
+        jsonrpc: "2.0",
+        id: rpc.id,
+        result: { content: [{ type: "text", text: "ok" }] },
+      };
+    }
+    return {
+      jsonrpc: "2.0",
+      id: rpc.id,
+      error: { code: -32601, message: `No method ${String(rpc.method)}` },
+    };
+  };
+
+  let promptCursorSeq = 1;
+
+  const defaultHarnessKit: HarnessKit = {
+    conversation: async (delivery, scope: HarnessScope) => {
+      if (delivery.trigger.type === "mention") {
+        const event = delivery.trigger.event;
+        if (event.pubkey !== delivery.agent.owner) {
+          return undefined;
+        }
+        const channel = delivery.channelId ?? "chan-1";
+        const rootTag = event.tags.find((t) => t[0] === "e" && t[3] === "root")?.[1];
+        const root = scope === "thread" ? rootTag ?? event.id : undefined;
+        return Object.freeze({
+          key: root ? `${channel}/${root}` : channel,
+          channel,
+          ...(root ? { root } : {}),
+          topLevel: !rootTag,
+          where: root ? `thread ${root} in ${channel}` : `channel ${channel}`,
+        });
+      }
+      if (delivery.trigger.type === "attention" || delivery.trigger.type === "plugin") {
+        const channel = delivery.trigger.channel;
+        const root = scope === "thread" ? delivery.trigger.root : undefined;
+        return Object.freeze({
+          key: root ? `${channel}/${root}` : channel,
+          channel,
+          ...(root ? { root } : {}),
+          topLevel: Boolean(delivery.trigger.topLevel),
+          where: root ? `thread ${root} in ${channel}` : `channel ${channel}`,
+        });
+      }
+      return undefined;
+    },
+    systemPrompt: async (_delivery, opts) => {
+      return `System prompt for ${opts.cwd} (scope=${opts.scope})${opts.instructions ? `\n${opts.instructions}` : ""}`;
+    },
+    turnPrompt: async (delivery, conversation, opts) => {
+      const cursor = `cursor-${promptCursorSeq++}`;
+      const triggerText =
+        delivery.trigger.type === "mention"
+          ? delivery.trigger.event.content
+          : "text" in delivery.trigger && typeof delivery.trigger.text === "string"
+            ? delivery.trigger.text
+            : "";
+      const prompt: HarnessPrompt = {
+        text: opts?.cursor ? `[since ${opts.cursor}] ${triggerText}` : triggerText,
+        cursor,
+        restore: () => {
+          restoredPrompts.push(`${conversation.key}:${cursor}`);
+        },
+      };
+      return prompt;
+    },
+    standalonePrompt: (agent, text) =>
+      `<context>\nScope: standalone\nAgent: ${agent.key}\n</context>\n\n${text}`,
+    tools: () => defaultMcpHandler,
+    reply: async (agent, conversation, text, replyOptions) => {
+      replies.push({ agent, conversation, text, options: replyOptions });
+    },
+    ...options.harnessOverrides,
+  };
+
+  const agents: Context["agents"] = {
+    register: <Config,>(type: AgentType<Config>) => {
+      registeredTypes.push(type as unknown as AgentType<unknown>);
+    },
+    harness: defaultHarnessKit,
+    ...(caps.transcriptUi
+      ? {
+          ui: {
+            Transcript: <T extends Transcript = Transcript>(props: TranscriptProps<T>) =>
+              react.createElement("Buzz.Transcript", props as unknown as Record<string, unknown>) as unknown as ReactElement,
+          },
+        }
+      : {}),
+    storage,
+    snapshot: () => ({
+      status: "ready",
+      agents: [],
+      running: [],
+      interrupted: [],
+    }),
+    subscribe: () => () => {},
+    subscribeSteps: () => () => {},
+    find: () => undefined,
+    handle: () => undefined,
+  };
+
+  const ctx: Context = {
+    react,
+    pluginOwner: { id: "com.iloveitaly.antigravity", revision: "test" },
+    host,
+    agents,
+    ...(pluginUi ? { ui: pluginUi } : {}),
+    reflect: {
+      get(name: string) {
+        if (name === "ui") {
+          return typeof options.uiOverride === "function"
+            ? options.uiOverride()
+            : pluginUi;
+        }
+        if (name === "host") return host;
+        if (name === "agents") return agents;
+        if (name === "react") return react;
+        return undefined;
+      },
+    } as Context["reflect"],
+    effect: (callback, label) => {
+      const cleanup = callback();
+      const entry = {
+        label,
+        cleanup: typeof cleanup === "function" ? cleanup : undefined,
+        disposed: false,
+      };
+      effects.push(entry);
+      return () => {
+        if (!entry.disposed) {
+          entry.disposed = true;
+          void entry.cleanup?.();
+        }
+      };
+    },
+  };
+
+  return {
+    ctx,
+    registeredTypes,
+    getRegisteredType<Config = unknown>(id = "antigravity"): AgentType<Config> {
+      const found = registeredTypes.find((t) => t.id === id);
+      if (!found) {
+        throw new Error(`No registered AgentType found with id "${id}"`);
+      }
+      return found as unknown as AgentType<Config>;
+    },
+    storageData,
+    spawns,
+    mcpServers,
+    async invokeMcp(url: string, message: unknown): Promise<unknown> {
+      const rec = mcpServers.find((m) => m.url === url);
+      if (!rec) throw new Error(`No fake MCP server found for URL "${url}"`);
+      if (rec.closed) throw new Error(`Fake MCP server "${url}" is already closed`);
+      return await rec.handler(message);
+    },
+    readFileCalls,
+    resolveDirectoryCalls,
+    runCommandCalls,
+    replies,
+    restoredPrompts,
+    effects,
+    async dispose(): Promise<void> {
+      for (let i = effects.length - 1; i >= 0; i--) {
+        const entry = effects[i];
+        if (!entry.disposed) {
+          entry.disposed = true;
+          await entry.cleanup?.();
+        }
+      }
+    },
+  };
+}
+
+export function createFakeAgent<Config>(
+  config: Config,
+  overrides: Partial<Agent<Config>> = {},
+): Agent<Config> {
+  return {
+    key: "agent-1",
+    pubkey: "agent-pubkey-1",
+    name: "Antigravity Test Agent",
+    type: "com.iloveitaly.antigravity/antigravity",
+    owner: "owner-pubkey-1",
+    relay: "wss://relay.example.test",
+    place: "here",
+    attention: {},
+    skipped: {},
+    timers: {},
+    attentionEnabled: false,
+    config,
+    ...overrides,
+  };
+}
+
+export function createFakeAgentHandle(overrides: Partial<AgentHandle> = {}): AgentHandle {
+  const emptyEvent: RelayEvent = {
+    id: "evt-stub",
+    pubkey: "agent-pubkey-1",
+    created_at: Math.floor(Date.now() / 1000),
+    kind: 1,
+    tags: [],
+    content: "",
+    sig: "sig-stub",
+  };
+  return {
+    key: "agent-1",
+    pubkey: "agent-pubkey-1",
+    relay: "wss://relay.example.test",
+    name: "Antigravity Test Agent",
+    owner: "owner-pubkey-1",
+    publish: async () => emptyEvent,
+    query: async () => [],
+    effectiveEdit: async () => emptyEvent,
+    searchProfiles: async () => [],
+    upload: async () => ({}),
+    media: async () => ({}),
+    gitAuth: async () => ({}),
+    remember: async () => emptyEvent,
+    attention: {},
+    ...overrides,
+  };
+}
+
+export type FakeDeliveryTracker<Config> = {
+  delivery: Delivery<Config>;
+  abortController: AbortController;
+  workingPromises: PromiseLike<unknown>[];
+  steps: Array<{ tool: string; target?: string }>;
+  ignoredRefusals: unknown[];
+  acknowledgedCalls: Array<Readonly<{ steering?: true }> | undefined>;
+  acceptedCount: number;
+  supersededCount: number;
+  interruptCallbacks: Array<() => Promise<void>>;
+  namedTitles: string[];
+  setCurrent(value: boolean): void;
+};
+
+export function createFakeDelivery<Config>(
+  config: Config,
+  overrides: Partial<Delivery<Config>> & {
+    content?: string;
+    authorPubkey?: string;
+    eventId?: string;
+    rootId?: string;
+  } = {},
+): FakeDeliveryTracker<Config> {
+  const abortController = new AbortController();
+  const agent = overrides.agent ?? createFakeAgentHandle();
+  const eventId = overrides.eventId ?? "evt-1";
+  const tags: string[][] = overrides.rootId ? [["e", overrides.rootId, "", "root"]] : [];
+  const defaultTrigger: Delivery<Config>["trigger"] = {
+    type: "mention",
+    event: {
+      id: eventId,
+      pubkey: overrides.authorPubkey ?? agent.owner,
+      created_at: Math.floor(Date.now() / 1000),
+      kind: 1,
+      tags,
+      content: overrides.content ?? "Hello Antigravity",
+      sig: "sig-1",
+    },
+  };
+
+  let isCurrent = true;
+  const tracker: FakeDeliveryTracker<Config> = {
+    delivery: undefined as unknown as Delivery<Config>,
+    abortController,
+    workingPromises: [],
+    steps: [],
+    ignoredRefusals: [],
+    acknowledgedCalls: [],
+    acceptedCount: 0,
+    supersededCount: 0,
+    interruptCallbacks: [],
+    namedTitles: [],
+    setCurrent(value: boolean) {
+      isCurrent = value;
+    },
+  };
+
+  tracker.delivery = {
+    trigger: overrides.trigger ?? defaultTrigger,
+    channelId: overrides.channelId ?? "chan-1",
+    agent,
+    config,
+    model: overrides.model,
+    effort: overrides.effort,
+    synced: overrides.synced,
+    revisions: overrides.revisions,
+    team: overrides.team,
+    signal: overrides.signal ?? abortController.signal,
+    workingUntil: (done) => {
+      tracker.workingPromises.push(done);
+    },
+    step: (tool, target) => {
+      tracker.steps.push({ tool, target });
+    },
+    ignored: (refusal) => {
+      tracker.ignoredRefusals.push(refusal);
+    },
+    acknowledged: (input) => {
+      tracker.acknowledgedCalls.push(input);
+    },
+    accepted: () => {
+      tracker.acceptedCount += 1;
+    },
+    superseded: () => {
+      tracker.supersededCount += 1;
+    },
+    interruptible: (stop) => {
+      tracker.interruptCallbacks.push(stop);
+    },
+    named: (title) => {
+      tracker.namedTitles.push(title);
+    },
+    current: () => isCurrent,
+  };
+
+  return tracker;
+}
+
+export function createFakeStandaloneTurn<Config>(
+  config: Config,
+  promptText: string | undefined,
+  overrides: Partial<StandaloneTurn<Config>> = {},
+): { turn: StandaloneTurn<Config>; abortController: AbortController; tracker: FakeDeliveryTracker<Config> } {
+  const abortController = new AbortController();
+  const tracker = createFakeDelivery(config, { signal: abortController.signal });
+  const turn: StandaloneTurn<Config> = {
+    delivery: overrides.delivery ?? tracker.delivery,
+    key: overrides.key ?? "standalone-1",
+    signal: overrides.signal ?? abortController.signal,
+    prompt: overrides.prompt ?? (async () => promptText),
+  };
+  return { turn, abortController, tracker };
+}

@@ -1,0 +1,35 @@
+{
+  "id": "com.iloveitaly.antigravity",
+  "name": "Antigravity",
+  "apiVersion": 1,
+  "description": "Run local Google Antigravity (agy acp) agents tied to custom workspace directories and AGENTS.md files.",
+  "discovery": {
+    "category": "agents",
+    "tags": ["coding-agents", "antigravity", "gemini", "acp", "agents-md"]
+  },
+  "host": {
+    "processes": [
+      {
+        "id": "agy",
+        "program": "agy",
+        "args": ["acp", "--process-per-session"]
+      }
+    ],
+    "commands": [
+      {
+        "id": "agy-version",
+        "program": "agy",
+        "args": ["--version"],
+        "maxOutputBytes": 4096
+      },
+      {
+        "id": "agy-models",
+        "program": "agy",
+        "args": ["models"],
+        "maxOutputBytes": 65536
+      }
+    ],
+    "mcp": true,
+    "files": true
+  }
+}
