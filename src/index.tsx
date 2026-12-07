@@ -17,11 +17,12 @@ import {
 } from "./config.ts";
 import { createAntigravityProvider } from "./provider.ts";
 import { createHarnessRunner } from "./runner.ts";
+import { registerSopsCompletion } from "./sops-completion.ts";
 import { createActivityTab, createTranscriptStore } from "./transcript.tsx";
 import { createAntigravityUi } from "./ui.tsx";
 import { resolveWorkspaceDir, validateWorkspaceRelativePath } from "./utils.ts";
 
-export const inject = ["react", "agents", "host"] as const;
+export const inject = ["react", "agents", "host", "conversation"] as const;
 
 export function apply(ctx: Context): void {
   const React = ctx.react;
@@ -47,9 +48,11 @@ export function apply(ctx: Context): void {
     onRuntimeConfigChanged: (agentKey, next) =>
       runner.notifyRuntimeConfigSaved(agentKey, next),
   });
+  const sopsCompletion = registerSopsCompletion(ctx);
 
   ctx.effect(
     () => () => {
+      sopsCompletion.dispose();
       uiViews.dispose();
       return Promise.all([runner.dispose(), providerRuntime.dispose()]).then(() => undefined);
     },
@@ -87,6 +90,10 @@ export function apply(ctx: Context): void {
     icon: AntigravityIcon,
     supportsGuardedWake: true,
     resumes: true,
+    invocationRouting: true,
+    conversationFolders: true,
+    conversationSections: true,
+    notes: true,
     timeoutMs: HANDOVER_TIMEOUT_MS,
     skillFolders: SKILL_FOLDERS,
     protectionUnavailable: PROTECTION_UNAVAILABLE,
@@ -116,9 +123,13 @@ export function apply(ctx: Context): void {
         title: "Settings",
         role: "settings",
         splitSettings: true,
+        reconcilesConfig: true,
         component: uiViews.SettingsTab,
       },
-      createActivityTab(ctx, transcriptStore),
+      createActivityTab(ctx, transcriptStore, {
+        sessions: runner.sessions,
+        getConversationLabel: runner.getConversationLabel,
+      }),
     ],
     async readFile(agent, filePath, signal) {
       signal.throwIfAborted();

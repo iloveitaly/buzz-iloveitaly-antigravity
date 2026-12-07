@@ -13,6 +13,16 @@
         "id": "agy",
         "program": "agy",
         "args": ["acp", "--process-per-session"]
+      },
+      {
+        "id": "agy-mise",
+        "program": "mise",
+        "args": ["-q", "exec", "--", "agy", "acp", "--process-per-session"]
+      },
+      {
+        "id": "list-sops",
+        "program": "find",
+        "args": ["-L", ".", "-maxdepth", "4", "-type", "f", "-name", "*.md"]
       }
     ],
     "commands": [
@@ -23,10 +33,28 @@
         "maxOutputBytes": 4096
       },
       {
+        "id": "agy-version-mise",
+        "program": "mise",
+        "args": ["exec", "--", "agy", "--version"],
+        "maxOutputBytes": 4096
+      },
+      {
         "id": "agy-models",
         "program": "agy",
         "args": ["models"],
         "maxOutputBytes": 65536
+      },
+      {
+        "id": "agy-models-mise",
+        "program": "mise",
+        "args": ["exec", "--", "agy", "models"],
+        "maxOutputBytes": 65536
+      },
+      {
+        "id": "mise-version",
+        "program": "mise",
+        "args": ["--version"],
+        "maxOutputBytes": 4096
       }
     ],
     "mcp": true,

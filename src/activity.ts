@@ -3,7 +3,7 @@ import { isRecord, nonEmptyString } from "./utils.ts";
 const MAX_TARGET_LENGTH = 60;
 
 export type TurnActivityCallbacks = Readonly<{
-  onStep?: (tool: string, target?: string) => void;
+  onStep?: (tool: string, target?: string, origin?: "buzz") => void;
   onNamed?: (title: string) => void;
 }>;
 
@@ -27,7 +27,12 @@ function basenameOf(filePath: string): string {
   return base || normalized;
 }
 
-export function normalizeToolName(update: Record<string, unknown>): string {
+const BUZZ_TOOL_PREFIX_RE = /^(?:mcp__buzz__|mcp_buzz_|buzz__+|buzz\.|buzz:\s*)(.+)$/i;
+const BUZZ_EXACT_TOOL_RE = /^(?:run\s+)?(?:mcp_+buzz_+|buzz__+|buzz\.|buzz:\s*)([a-z][a-z0-9_]*)$/i;
+
+export function normalizeToolStep(
+  update: Record<string, unknown>,
+): Readonly<{ tool: string; origin?: "buzz" }> {
   let raw =
     nonEmptyString(update.name) ??
     nonEmptyString(update.title) ??
@@ -36,17 +41,47 @@ export function normalizeToolName(update: Record<string, unknown>): string {
 
   raw = raw.replace(/^run\s+/i, "").trim();
 
-  // Strip MCP prefixes: mcp__server__tool, mcp_buzz_tool, mcp_<server>_<tool>
-  const doublePrefix = /^mcp__[^_]+__(.+)$/i.exec(raw);
-  if (doublePrefix) return doublePrefix[1];
+  const buzzMatch = BUZZ_TOOL_PREFIX_RE.exec(raw);
+  if (buzzMatch) {
+    return { tool: buzzMatch[1], origin: "buzz" };
+  }
 
-  const buzzPrefix = /^mcp_buzz_(.+)$/i.exec(raw);
-  if (buzzPrefix) return buzzPrefix[1];
+  // Strip generic MCP prefixes: mcp__server__tool, mcp_<server>_<tool>
+  const doublePrefix = /^mcp__[^_]+__(.+)$/i.exec(raw);
+  if (doublePrefix) return { tool: doublePrefix[1] };
 
   const singlePrefix = /^mcp_[^_]+_(.+)$/i.exec(raw);
-  if (singlePrefix) return singlePrefix[1];
+  if (singlePrefix) return { tool: singlePrefix[1] };
 
-  return raw;
+  return { tool: raw };
+}
+
+export function normalizeToolName(update: Record<string, unknown>): string {
+  return normalizeToolStep(update).tool;
+}
+
+/** Formats Buzz MCP tool names as `mcp__buzz__<tool>` so host ActivityTranscript renders readable titles. */
+export function formatTranscriptToolTitle(
+  update: Record<string, unknown>,
+  fallbackTitle?: string,
+): string {
+  const candidates = [nonEmptyString(update.name), nonEmptyString(update.title)];
+  for (const candidate of candidates) {
+    if (!candidate) continue;
+    const match = BUZZ_EXACT_TOOL_RE.exec(candidate.trim());
+    if (match) {
+      return `mcp__buzz__${match[1].toLowerCase()}`;
+    }
+  }
+
+  return (
+    nonEmptyString(update.title) ??
+    (nonEmptyString(update.name) && (!fallbackTitle || fallbackTitle === "tool")
+      ? normalizeToolName(update)
+      : undefined) ??
+    fallbackTitle ??
+    "tool"
+  );
 }
 
 export function extractToolTarget(update: Record<string, unknown>): string | undefined {
@@ -97,12 +132,12 @@ export function createTurnActivityTracker(
   let lastStepKey: string | undefined;
   let emittedTitle: string | undefined;
 
-  function emitStep(tool: string, target?: string): void {
+  function emitStep(tool: string, target?: string, origin?: "buzz"): void {
     const cleanTarget = target && target.length > 0 ? target : undefined;
-    const key = `${tool}\0${cleanTarget ?? ""}`;
+    const key = `${origin ?? ""}:${tool}\0${cleanTarget ?? ""}`;
     if (key === lastStepKey) return;
     lastStepKey = key;
-    callbacks.onStep?.(tool, cleanTarget);
+    callbacks.onStep?.(tool, cleanTarget, origin);
   }
 
   function handleUpdate(update: Record<string, unknown>): void {
@@ -131,9 +166,9 @@ export function createTurnActivityTracker(
         if (status === "completed" || status === "failed" || status === "cancelled") {
           break;
         }
-        const tool = normalizeToolName(update);
+        const { tool, origin } = normalizeToolStep(update);
         const target = extractToolTarget(update);
-        emitStep(tool, target);
+        emitStep(tool, target, origin);
         break;
       }
 

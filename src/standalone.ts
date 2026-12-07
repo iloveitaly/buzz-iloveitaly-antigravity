@@ -10,9 +10,10 @@ import { createTurnActivityTracker } from "./activity.ts";
 import {
   normalizeConfig,
   PROTECTION_UNAVAILABLE,
+  resolveTurnModelAndEffort,
   type AntigravityConfig,
 } from "./config.ts";
-import { startBuzzMcpSession, type BuzzMcpSession } from "./mcp-wrapper.ts";
+import { startBuzzMcpSession, type BuzzMcpSession, type McpToolCallEvent } from "./mcp-wrapper.ts";
 import { buildSystemPrompt } from "./prompt.ts";
 import type { AntigravityProviderDefaults } from "./provider.ts";
 import type { TranscriptStore, TurnTranscriptSession } from "./transcript.tsx";
@@ -20,6 +21,7 @@ import {
   DESKTOP_HOST_UNAVAILABLE,
   DISPOSED_RUNTIME_ERROR,
   isDesktopHost,
+  isTimeoutAbort,
   resolveWorkspaceDir,
 } from "./utils.ts";
 
@@ -74,8 +76,10 @@ export async function executeStandaloneTurn(
     return { ok: false, error: DISPOSED_RUNTIME_ERROR };
   }
 
+  const isDeliveryHardAborted = (): boolean =>
+    delivery.signal.aborted && !isTimeoutAbort(delivery.signal);
   const isAborted = (): boolean =>
-    turn.signal.aborted || delivery.signal.aborted;
+    turn.signal.aborted || isDeliveryHardAborted();
 
   if (isAborted()) {
     return { ok: true };
@@ -105,14 +109,34 @@ export async function executeStandaloneTurn(
   const kit = ctx.agents.harness;
   const config = normalizeConfig(delivery.config);
   const providerDefaults = deps.getProviderDefaults?.();
-  const explicitModel = delivery.model?.trim() || config.model.trim();
-  const desiredModel = explicitModel || providerDefaults?.model.trim() || "";
-  const desiredEffort =
-    delivery.effort?.trim() ||
-    config.effort.trim() ||
-    (!explicitModel || explicitModel === providerDefaults?.model.trim()
-      ? providerDefaults?.effort.trim() || ""
-      : "");
+  let routeModel: string | undefined;
+  let routeEffort: string | undefined;
+  if (!delivery.model?.trim() && typeof delivery.route === "function") {
+    try {
+      const pick = await delivery.route();
+      routeModel = pick?.model;
+      routeEffort = pick?.effort;
+    } catch (err) {
+      if (isAborted()) {
+        return { ok: true };
+      }
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+  const { desiredModel, desiredEffort } = resolveTurnModelAndEffort({
+    deliveryModel: delivery.model?.trim() || "",
+    deliveryEffort: delivery.effort?.trim() || "",
+    routedModel: routeModel,
+    routedEffort: routeEffort,
+    inheritedStickyModel: "",
+    inheritedStickyEffort: "",
+    configModel: config.model,
+    configEffort: config.effort,
+    providerDefaults,
+  });
 
   let mcpSession: BuzzMcpSession | undefined;
   let lease: FrontProcessLease | undefined;
@@ -122,6 +146,7 @@ export async function executeStandaloneTurn(
   let unregisterActiveTurn: (() => void) | undefined;
   let detachAborts: (() => void) | undefined;
   let turnTranscript: TurnTranscriptSession | undefined;
+  let latestContextTokens: number | undefined;
   let cancelRequested = false;
   let activeCancel: (() => Promise<void>) | undefined;
   let cancelGraceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -170,8 +195,15 @@ export async function executeStandaloneTurn(
 
     const standaloneText = kit.standalonePrompt(delivery.agent, rawText);
 
+    let mcpCallBuffer: McpToolCallEvent[] | undefined = [];
+    let forwardMcpCall = (ev: McpToolCallEvent): void => {
+      mcpCallBuffer?.push(ev);
+    };
+
     mcpSession = await startBuzzMcpSession(ctx, delivery.agent, cwd, undefined, {
       sandbox: config.sandbox,
+      contextTokens: () => latestContextTokens,
+      onToolCall: (ev) => forwardMcpCall(ev),
     });
     if (cancelRequested || isAborted() || deps.isDisposed()) {
       return { ok: true };
@@ -225,7 +257,7 @@ export async function executeStandaloneTurn(
     }
 
     const activity = createTurnActivityTracker({
-      onStep: (tool, target) => delivery.step?.(tool, target),
+      onStep: (tool, target, origin) => delivery.step?.(tool, target, origin),
       onNamed: (title) => delivery.named?.(title),
     });
 
@@ -244,8 +276,38 @@ export async function executeStandaloneTurn(
       systemPrompt,
       promptText: standaloneText,
     });
+    if (turnTranscript) {
+      const currentTranscript = turnTranscript;
+      if (mcpCallBuffer && mcpCallBuffer.length > 0) {
+        for (const buffered of mcpCallBuffer) {
+          currentTranscript.recordMcpToolResult(buffered);
+        }
+      }
+      mcpCallBuffer = undefined;
+      forwardMcpCall = (ev) => currentTranscript.recordMcpToolResult(ev);
+    } else {
+      mcpCallBuffer = undefined;
+      forwardMcpCall = () => {};
+    }
 
+    const reportedActionIds = new Set<string>();
     unsubscribeUpdates = client.subscribeSession(currentSessionId, (update) => {
+      if (
+        update.sessionUpdate === "usage_update" &&
+        typeof update.used === "number" &&
+        Number.isFinite(update.used) &&
+        update.used >= 0
+      ) {
+        latestContextTokens = update.used;
+      }
+      if (update.sessionUpdate === "tool_call") {
+        const callId =
+          typeof update.toolCallId === "string" ? update.toolCallId.trim() : "";
+        if (callId && !reportedActionIds.has(callId)) {
+          reportedActionIds.add(callId);
+          delivery.action?.(callId);
+        }
+      }
       activity.handleUpdate(update);
       turnTranscript?.handleUpdate(update);
     });
@@ -256,19 +318,21 @@ export async function executeStandaloneTurn(
       },
     );
 
-    const onAbort = () => {
+    const onTurnAbort = () => {
       void sendCancel();
     };
-    const signals: AbortSignal[] =
-      delivery.signal === turn.signal
-        ? [turn.signal]
-        : [turn.signal, delivery.signal];
-    for (const sig of signals) {
-      sig.addEventListener("abort", onAbort, { once: true });
+    const onDeliveryAbort = () => {
+      if (isTimeoutAbort(delivery.signal)) return;
+      void sendCancel();
+    };
+    turn.signal.addEventListener("abort", onTurnAbort, { once: true });
+    if (delivery.signal !== turn.signal) {
+      delivery.signal.addEventListener("abort", onDeliveryAbort, { once: true });
     }
     detachAborts = () => {
-      for (const sig of signals) {
-        sig.removeEventListener("abort", onAbort);
+      turn.signal.removeEventListener("abort", onTurnAbort);
+      if (delivery.signal !== turn.signal) {
+        delivery.signal.removeEventListener("abort", onDeliveryAbort);
       }
     };
 

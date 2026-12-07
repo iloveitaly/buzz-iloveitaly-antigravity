@@ -76,23 +76,51 @@ describe("Build contract & API v1 manifest", () => {
         program: "agy",
         args: ["acp", "--process-per-session"],
       },
+      {
+        id: "agy-mise",
+        program: "mise",
+        args: ["-q", "exec", "--", "agy", "acp", "--process-per-session"],
+      },
+      {
+        id: "list-sops",
+        program: "find",
+        args: ["-L", ".", "-maxdepth", "4", "-type", "f", "-name", "*.md"],
+      },
     ]);
 
     const commands = host.commands as Array<Record<string, unknown>>;
     assert.ok(Array.isArray(commands));
     const versionCmd = commands.find((c) => c.id === "agy-version");
+    const versionMiseCmd = commands.find((c) => c.id === "agy-version-mise");
     const modelsCmd = commands.find((c) => c.id === "agy-models");
+    const modelsMiseCmd = commands.find((c) => c.id === "agy-models-mise");
+    const miseVersionCmd = commands.find((c) => c.id === "mise-version");
     assert.ok(versionCmd, "manifest must declare agy-version command");
     assert.equal(versionCmd.program, "agy");
     assert.deepEqual(versionCmd.args, ["--version"]);
+    assert.ok(versionMiseCmd, "manifest must declare agy-version-mise command");
+    assert.equal(versionMiseCmd.program, "mise");
+    assert.deepEqual(versionMiseCmd.args, ["exec", "--", "agy", "--version"]);
     assert.ok(modelsCmd, "manifest must declare agy-models command");
     assert.equal(modelsCmd.program, "agy");
     assert.deepEqual(modelsCmd.args, ["models"]);
+    assert.ok(modelsMiseCmd, "manifest must declare agy-models-mise command");
+    assert.equal(modelsMiseCmd.program, "mise");
+    assert.deepEqual(modelsMiseCmd.args, ["exec", "--", "agy", "models"]);
     assert.ok(
       typeof modelsCmd.maxOutputBytes === "number" &&
         modelsCmd.maxOutputBytes >= 4096 &&
         modelsCmd.maxOutputBytes <= 1048576,
       "agy-models maxOutputBytes must be within Buzz limits",
+    );
+    assert.ok(miseVersionCmd, "manifest must declare mise-version command");
+    assert.equal(miseVersionCmd.program, "mise");
+    assert.deepEqual(miseVersionCmd.args, ["--version"]);
+    assert.ok(
+      typeof miseVersionCmd.maxOutputBytes === "number" &&
+        miseVersionCmd.maxOutputBytes >= 1024 &&
+        miseVersionCmd.maxOutputBytes <= 1048576,
+      "mise-version maxOutputBytes must be within Buzz limits",
     );
   });
 
@@ -146,7 +174,7 @@ describe("Build contract & API v1 manifest", () => {
 
     assert.equal(typeof mod.apply, "function", "plugin.js must export apply(ctx)");
     assert.ok(Array.isArray(mod.inject), "plugin.js must export inject array");
-    assert.deepEqual(mod.inject, ["react", "agents", "host"]);
+    assert.deepEqual(mod.inject, ["react", "agents", "host", "conversation"]);
   });
 
   it("ships a valid icon.png within Buzz plugin-manager size and pixel limits", () => {

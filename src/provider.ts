@@ -10,6 +10,7 @@ import type {
 import {
   AcpClient,
   AcpRpcError,
+  detectMise,
   type AcpConfigOption,
   type AcpSessionResult,
 } from "./acp-bridge.ts";
@@ -25,7 +26,9 @@ import {
   resolveWorkspaceDir,
 } from "./utils.ts";
 
+/** In-memory TTL for discovered models/thinking levels so UI dropdowns stay instant without spawning repeated `agy acp` probes (cleared immediately by Recheck). */
 export const MODELS_CACHE_TTL_MS = 5 * 60_000;
+/** Backoff after a failed ACP model probe before retrying ACP (falls back to `agy models` TSV during cooldown). */
 export const MODELS_FAILURE_COOLDOWN_MS = 15_000;
 export const PROVIDER_DEFAULTS_STORAGE_KEY = "com.iloveitaly.antigravity.provider-defaults.v1";
 
@@ -409,6 +412,7 @@ export function createAntigravityProvider(ctx: Context): AntigravityProviderRunt
   let disposed = false;
   let hasChecked = false;
   let versionText: string | null = null;
+  let useMiseFallback = false;
   let checkSeq = 0;
   let cachedCatalog: CachedCatalog | null = null;
   let lastDiscoveryFailureAt = 0;
@@ -495,6 +499,7 @@ export function createAntigravityProvider(ctx: Context): AntigravityProviderRunt
       sandbox,
       includeDefaultCustomizations: true,
       cwd,
+      useMise: useMiseFallback,
     });
     if (disposed) {
       await client.kill();
@@ -537,6 +542,7 @@ export function createAntigravityProvider(ctx: Context): AntigravityProviderRunt
     // Readiness re-check always invalidates cached model discovery and failure backoff.
     cachedCatalog = null;
     lastDiscoveryFailureAt = 0;
+    useMiseFallback = false;
 
     if (!isDesktopHost(ctx, { requireRunCommand: true })) {
       setSnapshot({
@@ -572,10 +578,40 @@ export function createAntigravityProvider(ctx: Context): AntigravityProviderRunt
       return;
     }
 
-    const parsedVersion = versionOutput
+    let parsedVersion = versionOutput
       ?.split(/\r?\n/)
       .map((line) => line.trim())
       .find((line) => line.length > 0);
+
+    if (!parsedVersion && !desktopUnavailable && (await detectMise(ctx.host))) {
+      try {
+        const miseVersionOutput = await ctx.host.runCommand("agy-version-mise");
+        const miseParsedVersion = miseVersionOutput
+          ?.split(/\r?\n/)
+          .map((line) => line.trim())
+          .find((line) => line.length > 0);
+        if (miseParsedVersion) {
+          parsedVersion = miseParsedVersion;
+          useMiseFallback = true;
+        }
+      } catch (err) {
+        if (isDesktopUnavailableError(err)) {
+          desktopUnavailable = true;
+        }
+      }
+    }
+
+    if (disposed || seq !== checkSeq) return;
+
+    if (desktopUnavailable) {
+      versionText = null;
+      setSnapshot({
+        readiness: "attention",
+        attentionLabel: "Buzz Desktop required",
+        attentionDescription: DESKTOP_ONLY_GUIDANCE,
+      });
+      return;
+    }
 
     if (!parsedVersion) {
       versionText = null;
@@ -671,18 +707,36 @@ export function createAntigravityProvider(ctx: Context): AntigravityProviderRunt
 
     // Fallback to `agy models` TSV output when the ACP probe cannot complete
     if (!disposed && typeof ctx.host?.runCommand === "function") {
-      try {
-        const tsvOutput = await ctx.host.runCommand("agy-models");
-        if (tsvOutput) {
-          const catalog = parseAgyModelsTsv(tsvOutput);
-          if (catalog.models.length > 0) {
-            cacheCatalog(catalog, "tsv");
-            lastDiscoveryFailureAt = 0;
-            return buildAgentModelsResponse(catalog, agent, currentDefaults);
+      const commands = useMiseFallback
+        ? (["agy-models-mise", "agy-models"] as const)
+        : (["agy-models"] as const);
+      const tryTsvCommand = async (
+        commandId: "agy-models" | "agy-models-mise",
+      ): Promise<Models | undefined> => {
+        try {
+          const tsvOutput = await ctx.host.runCommand(commandId);
+          if (tsvOutput) {
+            const catalog = parseAgyModelsTsv(tsvOutput);
+            if (catalog.models.length > 0) {
+              cacheCatalog(catalog, "tsv");
+              lastDiscoveryFailureAt = 0;
+              return buildAgentModelsResponse(catalog, agent, currentDefaults);
+            }
           }
+        } catch {
+          // Ignore command failures and allow fallback attempts.
         }
-      } catch {
-        // Ignore command failures and return empty catalog below.
+        return undefined;
+      };
+
+      for (const commandId of commands) {
+        const result = await tryTsvCommand(commandId);
+        if (result) return result;
+      }
+
+      if (!useMiseFallback && !disposed && (await detectMise(ctx.host))) {
+        const result = await tryTsvCommand("agy-models-mise");
+        if (result) return result;
       }
     }
 

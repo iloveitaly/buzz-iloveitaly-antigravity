@@ -321,6 +321,7 @@ declare module "@buzz/author" {
     truncated: boolean;
     permission?: { options: string[]; outcome?: string };
     children?: TranscriptItem[];
+    childrenLabel?: string;
   };
 
   export type TranscriptItem =
@@ -356,6 +357,7 @@ declare module "@buzz/author" {
     turnId: string;
     channelId: string | null;
     threadRootId: string | null | undefined;
+    where?: string;
     source?: string;
     triggeringEventIds: string[];
     sessionId?: string;
@@ -394,6 +396,26 @@ declare module "@buzz/author" {
     notes?: (transcript: T) => ReactNode;
   };
 
+  export type PanelSubviewProps = {
+    title: string;
+    backLabel: string;
+    onBack(options?: { keepOwner?: boolean }): void;
+    children: ReactNode;
+  };
+
+  export type OpenTranscriptRequest<T> = {
+    initial: T | undefined;
+    searching?: boolean | undefined;
+    opening: number;
+    done(): void;
+  };
+
+  export type OpenTranscriptResult<T> = {
+    open: T | undefined;
+    show(row: T): void;
+    back(options?: { keepOwner?: boolean }): void;
+  };
+
   // ---------------------------------------------------------------------------
   // Harness Kit (src/features/agent-harness/kit.ts)
   // ---------------------------------------------------------------------------
@@ -423,6 +445,7 @@ declare module "@buzz/author" {
       options: Readonly<{
         scope: HarnessScope;
         cwd: string;
+        workspace?: string;
         instructions: string;
         tools?: boolean;
         conversation?: HarnessConversation;
@@ -437,7 +460,10 @@ declare module "@buzz/author" {
     tools(
       agent: AgentHandle,
       conversation?: HarnessConversation,
-      options?: Readonly<{ read?(path: string): Promise<Uint8Array> }>,
+      options?: Readonly<{
+        read?(path: string): Promise<Uint8Array>;
+        contextTokens?: () => number | undefined;
+      }>,
     ): McpHandler;
     reply(
       agent: AgentHandle,
@@ -624,6 +650,8 @@ declare module "@buzz/author" {
     prompt(): Promise<string | undefined>;
   }>;
 
+  export type TurnPick = Readonly<{ model?: string; effort?: string }>;
+
   export type TurnResult = Readonly<{ ok: boolean; error?: string }>;
 
   export type Delivery<Config = unknown> = Readonly<{
@@ -635,10 +663,12 @@ declare module "@buzz/author" {
     synced?: Readonly<Record<string, string>>;
     model?: string;
     effort?: string;
+    route?: () => Promise<TurnPick | undefined>;
     team?: string;
     signal: AbortSignal;
     workingUntil(done: PromiseLike<unknown>): void;
-    step?(tool: string, target?: string): void;
+    step?(tool: string, target?: string, origin?: "buzz"): void;
+    action?(eventId: string, observedAt?: number): void;
     ignored?(refusal?: unknown): void;
     acknowledged?(input?: Readonly<{ steering?: true }>): void;
     accepted?(): void;
@@ -747,6 +777,10 @@ declare module "@buzz/author" {
         settings: Readonly<Record<string, string>>,
       ): Config;
     }>;
+    invocationRouting?: true;
+    conversationFolders?: true;
+    conversationSections?: true;
+    notes?: true;
     skillFolders?: readonly string[];
     protectionUnavailable?: string;
     retire?(key: string): Promise<void>;
@@ -760,6 +794,13 @@ declare module "@buzz/author" {
     timeoutMs?: number;
     resumes?: boolean;
   };
+
+  export type AgentSaveButtonProps = Readonly<{
+    form: string;
+    saving: boolean;
+    disabled: boolean;
+    dirty?: boolean;
+  }>;
 
   export type AgentsSnapshot = Readonly<{
     status: "unavailable" | "loading" | "ready" | "error";
@@ -776,6 +817,14 @@ declare module "@buzz/author" {
       Transcript: <T extends Transcript = Transcript>(
         props: TranscriptProps<T>,
       ) => ReactElement;
+      SaveButton?: ComponentType<AgentSaveButtonProps>;
+      Subview?: (props: PanelSubviewProps) => ReactElement;
+      useOpenTranscript?: <T>(
+        conversation: AgentConversation | undefined,
+        title: (row: T) => string,
+        request?: OpenTranscriptRequest<T>,
+        close?: () => void,
+      ) => OpenTranscriptResult<T>;
     }>;
     readonly storage: AgentStore;
     snapshot(): AgentsSnapshot;
@@ -783,7 +832,111 @@ declare module "@buzz/author" {
     subscribeSteps(agent: AgentKey, listener: () => void): () => void;
     find(pubkey: string): Agent | undefined;
     handle(agent: AgentKey): AgentHandle | undefined;
+    conversationFolder?(agent: AgentKey, place: SessionPlace): string | undefined;
+    assignConversationFolder?(
+      agent: AgentKey,
+      place: SessionPlace,
+      path: string,
+    ): Promise<string>;
   };
+
+  // ---------------------------------------------------------------------------
+  // Conversation Completions & Composer Tools (src/features/conversation/contracts.ts)
+  // ---------------------------------------------------------------------------
+
+  export type ComposerChannelSummary = Readonly<{
+    id: string;
+    channelType?: "stream" | "forum" | "dm" | "solo" | "system";
+    members?: readonly string[];
+    participants?: readonly string[];
+  }>;
+
+  export type ComposerSession = Readonly<{
+    scope?: string;
+    channels?: Readonly<{
+      get?(channelId: string): ComposerChannelSummary | undefined;
+    }>;
+  }>;
+
+  export type ComposerObservation = Readonly<{
+    revision: number;
+    text: string;
+    start: number;
+    end: number;
+  }>;
+
+  export type CompletionContext = Readonly<{
+    session: ComposerSession;
+    scope: string;
+    channelId: string;
+    threadRootId?: string | undefined;
+  }>;
+
+  export type CompletionQuery = Readonly<{
+    start: number;
+    end: number;
+    query: string;
+  }>;
+
+  export type CompletionSuggestion = Readonly<{
+    id: string;
+    label: string;
+    detail?: string;
+    preview?: ReactNode;
+    edit: Readonly<{ text: string }>;
+  }>;
+
+  export type CompletionResult = Readonly<{
+    items: readonly CompletionSuggestion[];
+    status?: string;
+    retry?: () => void;
+  }>;
+
+  export type ComposerCompletionProps = CompletionContext &
+    Readonly<{
+      observation: ComposerObservation;
+      query: CompletionQuery;
+      publish(result: CompletionResult): (() => void) | false;
+    }>;
+
+  export type ComposerCompletion = Readonly<{
+    id: string;
+    title: string;
+    order?: number;
+    match(
+      observation: ComposerObservation,
+      context: CompletionContext,
+    ): CompletionQuery | null;
+    component: ComponentType<ComposerCompletionProps>;
+  }>;
+
+  export type ComposerRecipient = Readonly<{
+    pubkey: string;
+    name: string;
+  }>;
+
+  export type ComposerToolProps = Readonly<{
+    scope: string;
+    channelId: string;
+    threadRootId?: string | undefined;
+    recipients?: readonly ComposerRecipient[];
+    audience?: Readonly<{
+      recipients: readonly ComposerRecipient[];
+      named?: boolean;
+    }>;
+  }>;
+
+  export type ComposerTool = Readonly<{
+    id: string;
+    title: string;
+    order?: number;
+    component: ComponentType<ComposerToolProps>;
+  }>;
+
+  export type Conversation = Readonly<{
+    registerCompletion(provider: ComposerCompletion): void;
+    registerTool?(tool: ComposerTool): void;
+  }>;
 
   // ---------------------------------------------------------------------------
   // Cordis Context (augmented by Buzz host)
@@ -797,6 +950,7 @@ declare module "@buzz/author" {
     }>;
     host: Host;
     agents: Agents;
+    conversation?: Conversation;
     /** Read with `ctx.reflect.get("ui")` so older hosts return `undefined`. */
     ui?: PluginUi;
     reflect: {

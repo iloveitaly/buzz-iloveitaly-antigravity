@@ -19,6 +19,7 @@ import type {
 } from "@buzz/author";
 import {
   DEFAULT_CONFIG,
+  isRouteModel,
   isValidWorkspace,
   normalizeConfig,
   PROTECTION_UNAVAILABLE,
@@ -137,6 +138,7 @@ function resolveEffortAfterModelChange(
   nextModelId: string,
   currentEffort: string,
 ): string {
+  if (isRouteModel(nextModelId)) return "";
   const trimmedEffort = currentEffort.trim();
   if (!trimmedEffort) return "";
   const nextModel = findSelectedModel(catalog, nextModelId);
@@ -203,9 +205,47 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
   } = deps;
   const React = ctx.react;
 
+  type StoredSettingsDraft = {
+    base: AntigravityConfig;
+    draft: AntigravityConfig;
+    activeMounts: number;
+    expireTimer?: ReturnType<typeof setTimeout>;
+  };
+
+  const SETTINGS_DRAFT_EXPIRE_MS = 100;
+
+  function reconcileDraftWithSaved(
+    stored: StoredSettingsDraft,
+    nextSaved: AntigravityConfig,
+  ): AntigravityConfig {
+    return {
+      model: stored.draft.model === stored.base.model ? nextSaved.model : stored.draft.model,
+      effort: stored.draft.effort === stored.base.effort ? nextSaved.effort : stored.draft.effort,
+      instructions:
+        stored.draft.instructions === stored.base.instructions
+          ? nextSaved.instructions
+          : stored.draft.instructions,
+      workspace:
+        stored.draft.workspace === stored.base.workspace
+          ? nextSaved.workspace
+          : stored.draft.workspace,
+      scope: stored.draft.scope === stored.base.scope ? nextSaved.scope : stored.draft.scope,
+      sandbox:
+        stored.draft.sandbox === stored.base.sandbox ? nextSaved.sandbox : stored.draft.sandbox,
+      minimalPrompt:
+        stored.draft.minimalPrompt === stored.base.minimalPrompt
+          ? nextSaved.minimalPrompt
+          : stored.draft.minimalPrompt,
+      includeDefaultCustomizations:
+        stored.draft.includeDefaultCustomizations === stored.base.includeDefaultCustomizations
+          ? nextSaved.includeDefaultCustomizations
+          : stored.draft.includeDefaultCustomizations,
+    };
+  }
+
   let sharedCatalog: Models = EMPTY_MODELS;
   const catalogListeners = new Set<() => void>();
-  const settingsDrafts = new Map<string, AntigravityConfig>();
+  const settingsDrafts = new Map<string, StoredSettingsDraft>();
 
   function publishCatalog(next: Models): void {
     sharedCatalog = next;
@@ -813,15 +853,18 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
     variant?: "field" | "compact";
     onSelect: (nextEffortId: string) => void;
   }>) {
-    const selectedModel = findSelectedModel(catalog, selectedModelId);
+    const routeSelected = isRouteModel(selectedModelId);
+    const selectedModel = routeSelected ? undefined : findSelectedModel(catalog, selectedModelId);
     const efforts: readonly Effort[] = selectedModel?.efforts ?? [];
     const trimmed = value.trim();
-    const effectiveValue = efforts.some((e) => e.id === trimmed) ? trimmed : "";
+    const effectiveValue =
+      !routeSelected && efforts.some((e) => e.id === trimmed) ? trimmed : "";
     const defaultEffort = selectedModel?.effort
       ? efforts.find((e) => e.id === selectedModel.effort)
       : undefined;
-    const defaultLabel =
-      efforts.length === 0
+    const defaultLabel = routeSelected
+      ? "Automatic"
+      : efforts.length === 0
         ? selectedModel
           ? "Automatic"
           : "Default"
@@ -833,7 +876,7 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
       <UiSelect
         ariaLabel="Thinking level"
         value={effectiveValue}
-        disabled={Boolean(disabled || efforts.length === 0)}
+        disabled={Boolean(disabled || routeSelected || efforts.length === 0)}
         variant={variant}
         onChange={onSelect}
       >
@@ -1077,18 +1120,68 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
     const savedConfig = normalizeConfig(agent.config);
     const snap = useProviderSnapshot({ skipAutoCheck: Boolean(agent.protection) });
 
-    const [draft, setDraft] = React.useState<AntigravityConfig>(
-      () => settingsDrafts.get(agent.key) ?? savedConfig,
-    );
+    const [draft, setDraft] = React.useState<AntigravityConfig>(() => {
+      const stored = settingsDrafts.get(agent.key);
+      if (!stored) return savedConfig;
+      return reconcileDraftWithSaved(stored, savedConfig);
+    });
     const [saving, setSaving] = React.useState<boolean>(false);
     const [saveError, setSaveError] = React.useState<string | null>(null);
 
     React.useEffect(() => {
+      let entry = settingsDrafts.get(agent.key);
+      if (entry) {
+        if (entry.expireTimer !== undefined) {
+          clearTimeout(entry.expireTimer);
+          entry.expireTimer = undefined;
+        }
+        entry.activeMounts += 1;
+      } else {
+        entry = {
+          base: savedConfig,
+          draft: savedConfig,
+          activeMounts: 1,
+        };
+        settingsDrafts.set(agent.key, entry);
+      }
+
+      return () => {
+        const current = settingsDrafts.get(agent.key);
+        if (!current) return;
+        current.activeMounts = Math.max(0, current.activeMounts - 1);
+        if (current.activeMounts === 0) {
+          if (configsEqual(current.draft, current.base)) {
+            if (current.expireTimer !== undefined) {
+              clearTimeout(current.expireTimer);
+            }
+            settingsDrafts.delete(agent.key);
+            return;
+          }
+          if (current.expireTimer !== undefined) {
+            clearTimeout(current.expireTimer);
+          }
+          current.expireTimer = setTimeout(() => {
+            const latest = settingsDrafts.get(agent.key);
+            if (latest === current && latest.activeMounts === 0) {
+              settingsDrafts.delete(agent.key);
+            }
+          }, SETTINGS_DRAFT_EXPIRE_MS);
+          if (typeof current.expireTimer === "object" && "unref" in current.expireTimer) {
+            (current.expireTimer as { unref?: () => void }).unref?.();
+          }
+        }
+      };
+    }, [agent.key]);
+
+    React.useEffect(() => {
       const stored = settingsDrafts.get(agent.key);
       if (stored) {
-        setDraft(stored);
+        const reconciled = reconcileDraftWithSaved(stored, savedConfig);
+        stored.base = savedConfig;
+        stored.draft = reconciled;
+        setDraft(reconciled);
       } else {
-        setDraft(normalizeConfig(agent.config));
+        setDraft(savedConfig);
       }
     }, [
       agent.key,
@@ -1107,23 +1200,41 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
 
     const workspaceValid = isValidWorkspace(draft.workspace);
     const dirty = !configsEqual(draft, savedConfig);
+    const hasPendingHostSave = typeof settingsHost?.pendingSave === "function";
+    const dirtyForSave = dirty || hasPendingHostSave;
+    const canSave = dirtyForSave && workspaceValid && !saving;
     const fullAccess = !draft.sandbox;
+    const formId = `antigravity-settings-form-${agent.key}-${settingsSection ?? "all"}`;
 
     const updateDraft = (patch: Partial<AntigravityConfig>) => {
       setSaveError(null);
       setDraft((prev) => {
         const next: AntigravityConfig = { ...prev, ...patch };
-        if (configsEqual(next, savedConfig)) {
-          settingsDrafts.delete(agent.key);
+        const existing = settingsDrafts.get(agent.key);
+        if (existing) {
+          if (existing.expireTimer !== undefined) {
+            clearTimeout(existing.expireTimer);
+            existing.expireTimer = undefined;
+          }
+          existing.base = savedConfig;
+          existing.draft = next;
         } else {
-          settingsDrafts.set(agent.key, next);
+          settingsDrafts.set(agent.key, {
+            base: savedConfig,
+            draft: next,
+            activeMounts: 1,
+          });
         }
         return next;
       });
     };
 
     const handleReset = () => {
-      settingsDrafts.delete(agent.key);
+      const existing = settingsDrafts.get(agent.key);
+      if (existing) {
+        existing.base = savedConfig;
+        existing.draft = savedConfig;
+      }
       setSaveError(null);
       setDraft(savedConfig);
     };
@@ -1149,7 +1260,11 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
         } else {
           await save(nextToSave);
         }
-        settingsDrafts.delete(agent.key);
+        const existing = settingsDrafts.get(agent.key);
+        if (existing) {
+          existing.base = nextToSave;
+          existing.draft = nextToSave;
+        }
         setDraft(nextToSave);
         if (runtimeChanged) {
           await onRuntimeConfigChanged(agent.key, {
@@ -1168,9 +1283,11 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
 
     const showIdentity = settingsSection === undefined || settingsSection === "identity";
     const showRuntime = settingsSection === undefined || settingsSection === "runtime";
+    const HostSaveButton = ctx.agents?.ui?.SaveButton;
 
     return (
       <form
+        id={formId}
         data-buzz-ui=""
         onSubmit={handleSave}
         style={{
@@ -1363,24 +1480,47 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
           </p>
         ) : null}
 
-        <div style={{ display: "flex", justifyContent: "flex-end", gap: "var(--space-2, 8px)" }}>
-          <UiButton
-            variant="subtle"
-            type="button"
-            disabled={!dirty || saving}
-            onClick={handleReset}
-          >
-            Reset
-          </UiButton>
-          <UiButton
-            variant="prominent"
-            type="submit"
-            loading={saving}
-            disabled={!dirty || saving || !workspaceValid}
-          >
-            Save
-          </UiButton>
-        </div>
+        {HostSaveButton ? (
+          <>
+            {dirty ? (
+              <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                <UiButton
+                  variant="subtle"
+                  type="button"
+                  disabled={saving}
+                  onClick={handleReset}
+                >
+                  Reset
+                </UiButton>
+              </div>
+            ) : null}
+            <HostSaveButton
+              form={formId}
+              saving={saving}
+              disabled={!canSave}
+              dirty={dirtyForSave}
+            />
+          </>
+        ) : (
+          <div style={{ display: "flex", justifyContent: "flex-end", gap: "var(--space-2, 8px)" }}>
+            <UiButton
+              variant="subtle"
+              type="button"
+              disabled={!dirty || saving}
+              onClick={handleReset}
+            >
+              Reset
+            </UiButton>
+            <UiButton
+              variant="prominent"
+              type="submit"
+              loading={saving}
+              disabled={!canSave}
+            >
+              Save
+            </UiButton>
+          </div>
+        )}
       </form>
     );
   }
@@ -1434,6 +1574,22 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
       );
     };
 
+    const updateAnchorRect = () => {
+      const rect = triggerRef.current?.getBoundingClientRect?.();
+      if (rect) {
+        setAnchorRect({
+          top: rect.top,
+          bottom: rect.bottom,
+          left: rect.left,
+          right: rect.right,
+        });
+      }
+    };
+
+    const activeFamilyModels = activeFamily
+      ? families.find(([name]) => name === activeFamily)?.[1] ?? []
+      : [];
+
     React.useEffect(() => {
       if (!open) return undefined;
       if (typeof document === "undefined") return undefined;
@@ -1445,43 +1601,88 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
         }
         closeMenu();
       };
+      const topRows: Array<Readonly<{ id: string; family: string | null }>> = [
+        ...families.map(([familyName]) => ({
+          id: `family:${familyName}`,
+          family: familyName,
+        })),
+        { id: "action:reset", family: null },
+        { id: "action:configure", family: null },
+      ];
       const onKeyDown = (event: KeyboardEvent) => {
         if (event.key === "Escape") {
           event.stopPropagation();
           closeMenu();
           triggerRef.current?.focus?.();
+          return;
+        }
+        if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+          if (topRows.length === 0) return;
+          event.preventDefault();
+          const currentIndex = topRows.findIndex((row) => row.id === hoveredRow);
+          const step = event.key === "ArrowDown" ? 1 : -1;
+          const nextIndex =
+            currentIndex === -1
+              ? event.key === "ArrowDown"
+                ? 0
+                : topRows.length - 1
+              : (currentIndex + step + topRows.length) % topRows.length;
+          const nextRow = topRows[nextIndex];
+          setHoveredRow(nextRow.id);
+          setActiveFamily(nextRow.family);
+          setActiveModelId(null);
+          return;
+        }
+        if (event.key === "ArrowRight") {
+          if (activeFamily && activeFamilyModels.length > 0 && !activeModelId) {
+            event.preventDefault();
+            const firstModel = activeFamilyModels[0];
+            setActiveModelId(firstModel.id);
+            setHoveredRow(`model:${firstModel.id}`);
+          }
+          return;
+        }
+        if (event.key === "ArrowLeft") {
+          if (activeModelId) {
+            event.preventDefault();
+            setActiveModelId(null);
+            if (activeFamily) {
+              setHoveredRow(`family:${activeFamily}`);
+            }
+          } else if (activeFamily) {
+            event.preventDefault();
+            setHoveredRow(`family:${activeFamily}`);
+            setActiveFamily(null);
+          }
         }
       };
       document.addEventListener("mousedown", onPointerDown, true);
       document.addEventListener("keydown", onKeyDown, true);
+      if (typeof window !== "undefined") {
+        window.addEventListener("resize", updateAnchorRect);
+      }
+      document.addEventListener("scroll", updateAnchorRect, true);
       return () => {
         document.removeEventListener("mousedown", onPointerDown, true);
         document.removeEventListener("keydown", onKeyDown, true);
+        if (typeof window !== "undefined") {
+          window.removeEventListener("resize", updateAnchorRect);
+        }
+        document.removeEventListener("scroll", updateAnchorRect, true);
       };
-    }, [open]);
+    }, [open, hoveredRow, activeFamily, activeModelId, families.length, activeFamilyModels.length]);
 
     const toggleMenu = () => {
       if (open) {
         closeMenu();
         return;
       }
-      const rect = triggerRef.current?.getBoundingClientRect?.();
-      if (rect) {
-        setAnchorRect({
-          top: rect.top,
-          bottom: rect.bottom,
-          left: rect.left,
-          right: rect.right,
-        });
-      }
+      updateAnchorRect();
       setActiveFamily(null);
       setActiveModelId(null);
       setOpen(true);
     };
 
-    const activeFamilyModels = activeFamily
-      ? families.find(([name]) => name === activeFamily)?.[1] ?? []
-      : [];
     const activeModel = activeModelId
       ? activeFamilyModels.find((m) => m.id === activeModelId) ?? null
       : null;
@@ -1973,6 +2174,11 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
     ProviderDefaultControl,
     dispose() {
       catalogListeners.clear();
+      for (const entry of settingsDrafts.values()) {
+        if (entry.expireTimer !== undefined) {
+          clearTimeout(entry.expireTimer);
+        }
+      }
       settingsDrafts.clear();
       sharedCatalog = EMPTY_MODELS;
     },

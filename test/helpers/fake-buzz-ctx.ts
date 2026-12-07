@@ -1,9 +1,13 @@
 import type {
+  AgentConversation,
   Agent,
   AgentHandle,
   AgentStore,
   AgentType,
+  ComposerCompletion,
+  ComposerTool,
   Context,
+  Conversation,
   Delivery,
   HarnessConversation,
   HarnessKit,
@@ -12,8 +16,12 @@ import type {
   Host,
   HostMcpOptions,
   HostMcpServer,
+  HostProcess,
   HostProcessOptions,
   McpHandler,
+  OpenTranscriptRequest,
+  OpenTranscriptResult,
+  PanelSubviewProps,
   PluginUi,
   ReactElement,
   ReactNamespace,
@@ -116,12 +124,19 @@ export type FakeBuzzContextOptions = {
     resolveDirectory?: boolean;
     ui?: boolean;
     transcriptUi?: boolean;
+    subviewUi?: boolean;
+    saveButtonUi?: boolean;
+    conversation?: boolean;
   };
   homeDir?: string;
+  agents?: readonly Agent[];
   files?: Record<string, string | Uint8Array>;
   existingDirs?: readonly string[];
   commands?: Record<string, string | null | ((input?: string) => string | null | Promise<string | null>)>;
-  onSpawn?: (id: string, options: HostProcessOptions) => FakeAcpPeer | FakeAcpPeerOptions;
+  onSpawn?: (
+    id: string,
+    options: HostProcessOptions,
+  ) => FakeAcpPeer | FakeAcpPeerOptions | HostProcess;
   harnessOverrides?: Partial<HarnessKit>;
   mcpToolHandler?: McpHandler;
   initialStorage?: Record<string, string>;
@@ -132,7 +147,10 @@ export type FakeBuzzContextOptions = {
 export type FakeBuzzHarness = {
   ctx: Context;
   registeredTypes: AgentType<unknown>[];
+  registeredCompletions: ComposerCompletion[];
+  registeredTools: ComposerTool[];
   getRegisteredType<Config = unknown>(id?: string): AgentType<Config>;
+  setAgents(next: readonly Agent[]): void;
   storageData: Map<string, string>;
   spawns: SpawnRecord[];
   mcpServers: FakeMcpServerRecord[];
@@ -140,6 +158,17 @@ export type FakeBuzzHarness = {
   readFileCalls: ReadFileRecord[];
   resolveDirectoryCalls: ResolveDirectoryRecord[];
   runCommandCalls: Array<{ id: string; input?: string }>;
+  systemPromptCalls: Array<{
+    scope: string;
+    cwd: string;
+    workspace?: string;
+    instructions: string;
+    conversation?: HarnessConversation;
+  }>;
+  toolsOptionsCalls: Array<
+    Readonly<{ read?: (path: string) => Promise<Uint8Array>; contextTokens?: () => number | undefined }> | undefined
+  >;
+  conversationFolders: Map<string, string>;
   replies: ReplyRecord[];
   restoredPrompts: string[];
   effects: Array<{ label?: string; cleanup: (() => void | Promise<void>) | undefined; disposed: boolean }>;
@@ -155,6 +184,9 @@ export function createFakeBuzzContext(options: FakeBuzzContextOptions = {}): Fak
     resolveDirectory: options.capabilities?.resolveDirectory ?? isDesktop,
     ui: options.capabilities?.ui ?? true,
     transcriptUi: options.capabilities?.transcriptUi ?? true,
+    subviewUi: options.capabilities?.subviewUi ?? false,
+    saveButtonUi: options.capabilities?.saveButtonUi ?? false,
+    conversation: options.capabilities?.conversation ?? true,
   };
 
   const homeDir = options.homeDir ?? "/Users/test";
@@ -191,6 +223,9 @@ export function createFakeBuzzContext(options: FakeBuzzContextOptions = {}): Fak
   const readFileCalls: ReadFileRecord[] = [];
   const resolveDirectoryCalls: ResolveDirectoryRecord[] = [];
   const runCommandCalls: Array<{ id: string; input?: string }> = [];
+  const systemPromptCalls: FakeBuzzHarness["systemPromptCalls"] = [];
+  const toolsOptionsCalls: FakeBuzzHarness["toolsOptionsCalls"] = [];
+  const conversationFolders = new Map<string, string>();
   const replies: ReplyRecord[] = [];
   const restoredPrompts: string[] = [];
   const registeredTypes: AgentType<unknown>[] = [];
@@ -221,11 +256,15 @@ export function createFakeBuzzContext(options: FakeBuzzContextOptions = {}): Fak
   if (caps.spawn) {
     host.spawn = async (id, spawnOptions = {}) => {
       const custom = options.onSpawn?.(id, spawnOptions);
+      if (custom && typeof custom === "object" && "exited" in custom && "write" in custom) {
+        spawns.push({ id, options: spawnOptions, peer: custom as unknown as FakeAcpPeer });
+        return custom as HostProcess;
+      }
       const peer =
         custom instanceof FakeAcpPeer
           ? custom
           : new FakeAcpPeer({
-              ...custom,
+              ...(custom as FakeAcpPeerOptions | undefined),
               spawnId: id,
               spawnOptions,
             });
@@ -384,6 +423,13 @@ export function createFakeBuzzContext(options: FakeBuzzContextOptions = {}): Fak
       return undefined;
     },
     systemPrompt: async (_delivery, opts) => {
+      systemPromptCalls.push({
+        scope: opts.scope,
+        cwd: opts.cwd,
+        ...(opts.workspace ? { workspace: opts.workspace } : {}),
+        instructions: opts.instructions,
+        ...(opts.conversation ? { conversation: opts.conversation } : {}),
+      });
       return `System prompt for ${opts.cwd} (scope=${opts.scope})${opts.instructions ? `\n${opts.instructions}` : ""}`;
     },
     turnPrompt: async (delivery, conversation, opts) => {
@@ -405,12 +451,112 @@ export function createFakeBuzzContext(options: FakeBuzzContextOptions = {}): Fak
     },
     standalonePrompt: (agent, text) =>
       `<context>\nScope: standalone\nAgent: ${agent.key}\n</context>\n\n${text}`,
-    tools: () => defaultMcpHandler,
+    tools: (_agent, _conversation, toolsOpts) => {
+      toolsOptionsCalls.push(toolsOpts);
+      return defaultMcpHandler;
+    },
     reply: async (agent, conversation, text, replyOptions) => {
       replies.push({ agent, conversation, text, options: replyOptions });
     },
     ...options.harnessOverrides,
   };
+
+  let currentAgents: readonly Agent[] = options.agents ? [...options.agents] : [];
+  const agentListeners = new Set<() => void>();
+  const registeredCompletions: ComposerCompletion[] = [];
+  const registeredTools: ComposerTool[] = [];
+
+  const conversation: Conversation | undefined = caps.conversation
+    ? {
+        completionEntries: registeredCompletions,
+        toolEntries: registeredTools,
+        registerCompletion(provider: ComposerCompletion) {
+          (this as unknown as { completionEntries: ComposerCompletion[] }).completionEntries.push(
+            provider,
+          );
+        },
+        registerTool(tool: ComposerTool) {
+          (this as unknown as { toolEntries: ComposerTool[] }).toolEntries.push(tool);
+        },
+      } as Conversation
+    : undefined;
+
+  const useOpenTranscriptFake = <T,>(
+    conversation: AgentConversation | undefined,
+    _title: (row: T) => string,
+    request?: OpenTranscriptRequest<T>,
+    close?: () => void,
+  ): OpenTranscriptResult<T> => {
+    const runtimeReact = ctx.react;
+    const place = conversation
+      ? `${conversation.channelId}/${conversation.rootId ?? ""}`
+      : "";
+    const [shown, setShown] = runtimeReact.useState<
+      { place: string; row: T; initial?: true } | undefined
+    >(undefined);
+    const [offered, setOffered] = runtimeReact.useState<{
+      place: string;
+      opening?: number;
+    }>({ place: "" });
+    const [waiting, setWaiting] = runtimeReact.useState<string | undefined>(undefined);
+
+    const opening = request?.opening;
+    const moved = offered.place !== place;
+    const fresh = opening !== undefined && opening !== offered.opening;
+    let currentShown = shown;
+    let currentWaiting = waiting;
+
+    if (moved || fresh) {
+      setOffered({ place, ...(opening !== undefined ? { opening } : {}) });
+      const asked =
+        fresh && place && request?.initial !== undefined
+          ? { place, row: request.initial, initial: true as const }
+          : undefined;
+      if (moved || asked) {
+        currentShown = asked;
+        setShown(asked);
+      }
+      currentWaiting = fresh && !asked && place && request?.searching ? place : undefined;
+      setWaiting(currentWaiting);
+    } else if (waiting !== undefined) {
+      if (waiting !== place || !request) {
+        currentWaiting = undefined;
+        setWaiting(undefined);
+      } else if (request.initial !== undefined) {
+        currentWaiting = undefined;
+        currentShown = { place, row: request.initial, initial: true };
+        setWaiting(undefined);
+        setShown(currentShown);
+      } else if (!request.searching) {
+        currentWaiting = undefined;
+        setWaiting(undefined);
+      }
+    }
+
+    const pending = Boolean(place && currentWaiting === place);
+    runtimeReact.useEffect(() => {
+      if (!request || pending) return;
+      request.done();
+    }, [opening, pending]);
+
+    return {
+      open: currentShown?.place === place ? currentShown.row : undefined,
+      show(row: T) {
+        setWaiting(undefined);
+        setShown({ place, row });
+      },
+      back(opts?: { keepOwner?: boolean }) {
+        if (close && currentShown?.initial && !opts?.keepOwner) {
+          close();
+        } else {
+          setShown(undefined);
+        }
+      },
+    };
+  };
+
+  const folderKeyForPlace = (agentKey: string, place: { channelId: string; root?: string }) =>
+    `${agentKey}:${place.root ? `${place.channelId}/${place.root}` : place.channelId}`;
 
   const agents: Context["agents"] = {
     register: <Config,>(type: AgentType<Config>) => {
@@ -422,19 +568,55 @@ export function createFakeBuzzContext(options: FakeBuzzContextOptions = {}): Fak
           ui: {
             Transcript: <T extends Transcript = Transcript>(props: TranscriptProps<T>) =>
               react.createElement("Buzz.Transcript", props as unknown as Record<string, unknown>) as unknown as ReactElement,
+            ...(caps.saveButtonUi
+              ? {
+                  SaveButton: (props: {
+                    form: string;
+                    saving: boolean;
+                    disabled: boolean;
+                    dirty?: boolean;
+                  }) =>
+                    react.createElement(
+                      "Buzz.SaveButton",
+                      props as unknown as Record<string, unknown>,
+                    ) as unknown as ReactElement,
+                }
+              : {}),
+            ...(caps.subviewUi
+              ? {
+                  Subview: (props: PanelSubviewProps) =>
+                    react.createElement(
+                      "Buzz.Subview",
+                      props as unknown as Record<string, unknown>,
+                      props.children,
+                    ) as unknown as ReactElement,
+                  useOpenTranscript: useOpenTranscriptFake,
+                }
+              : {}),
           },
         }
       : {}),
     storage,
     snapshot: () => ({
       status: "ready",
-      agents: [],
+      agents: currentAgents,
       running: [],
       interrupted: [],
     }),
-    subscribe: () => () => {},
+    subscribe: (listener) => {
+      agentListeners.add(listener);
+      return () => {
+        agentListeners.delete(listener);
+      };
+    },
     subscribeSteps: () => () => {},
-    find: () => undefined,
+    find: (pubkey) => currentAgents.find((a) => a.pubkey === pubkey),
+    conversationFolder: (agentKey, place) =>
+      conversationFolders.get(folderKeyForPlace(agentKey, place)),
+    assignConversationFolder: async (agentKey, place, folderPath) => {
+      conversationFolders.set(folderKeyForPlace(agentKey, place), folderPath);
+      return folderPath;
+    },
     handle: () => undefined,
   };
 
@@ -443,6 +625,7 @@ export function createFakeBuzzContext(options: FakeBuzzContextOptions = {}): Fak
     pluginOwner: { id: "com.iloveitaly.antigravity", revision: "test" },
     host,
     agents,
+    ...(conversation ? { conversation } : {}),
     ...(pluginUi ? { ui: pluginUi } : {}),
     reflect: {
       get(name: string) {
@@ -453,6 +636,7 @@ export function createFakeBuzzContext(options: FakeBuzzContextOptions = {}): Fak
         }
         if (name === "host") return host;
         if (name === "agents") return agents;
+        if (name === "conversation") return conversation;
         if (name === "react") return react;
         return undefined;
       },
@@ -477,12 +661,20 @@ export function createFakeBuzzContext(options: FakeBuzzContextOptions = {}): Fak
   return {
     ctx,
     registeredTypes,
+    registeredCompletions,
+    registeredTools,
     getRegisteredType<Config = unknown>(id = "antigravity"): AgentType<Config> {
       const found = registeredTypes.find((t) => t.id === id);
       if (!found) {
         throw new Error(`No registered AgentType found with id "${id}"`);
       }
       return found as unknown as AgentType<Config>;
+    },
+    setAgents(next: readonly Agent[]) {
+      currentAgents = [...next];
+      for (const listener of Array.from(agentListeners)) {
+        listener();
+      }
     },
     storageData,
     spawns,
@@ -496,6 +688,9 @@ export function createFakeBuzzContext(options: FakeBuzzContextOptions = {}): Fak
     readFileCalls,
     resolveDirectoryCalls,
     runCommandCalls,
+    systemPromptCalls,
+    toolsOptionsCalls,
+    conversationFolders,
     replies,
     restoredPrompts,
     effects,
@@ -565,7 +760,8 @@ export type FakeDeliveryTracker<Config> = {
   delivery: Delivery<Config>;
   abortController: AbortController;
   workingPromises: PromiseLike<unknown>[];
-  steps: Array<{ tool: string; target?: string }>;
+  steps: Array<{ tool: string; target?: string; origin?: "buzz" }>;
+  actions: Array<{ eventId: string; observedAt?: number }>;
   ignoredRefusals: unknown[];
   acknowledgedCalls: Array<Readonly<{ steering?: true }> | undefined>;
   acceptedCount: number;
@@ -607,6 +803,7 @@ export function createFakeDelivery<Config>(
     abortController,
     workingPromises: [],
     steps: [],
+    actions: [],
     ignoredRefusals: [],
     acknowledgedCalls: [],
     acceptedCount: 0,
@@ -625,6 +822,7 @@ export function createFakeDelivery<Config>(
     config,
     model: overrides.model,
     effort: overrides.effort,
+    ...(overrides.route ? { route: overrides.route } : {}),
     synced: overrides.synced,
     revisions: overrides.revisions,
     team: overrides.team,
@@ -632,8 +830,13 @@ export function createFakeDelivery<Config>(
     workingUntil: (done) => {
       tracker.workingPromises.push(done);
     },
-    step: (tool, target) => {
-      tracker.steps.push({ tool, target });
+    step: (tool, target, origin) => {
+      tracker.steps.push(origin ? { tool, target, origin } : { tool, target });
+    },
+    action: (eventId, observedAt) => {
+      tracker.actions.push(
+        observedAt !== undefined ? { eventId, observedAt } : { eventId },
+      );
     },
     ignored: (refusal) => {
       tracker.ignoredRefusals.push(refusal);

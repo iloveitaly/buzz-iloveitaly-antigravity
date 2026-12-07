@@ -558,4 +558,67 @@ describe("Provider readiness & dynamic model/thinking discovery via apply(ctx)",
       await harness.dispose();
     }
   });
+
+  it("supports mise-only agy installs via agy-version-mise, agy-mise ACP probe, and agy-models-mise TSV fallback", async () => {
+    const plugin = await loadPlugin();
+    let failAcpProbe = false;
+
+    const harness = createFakeBuzzContext({
+      commands: {
+        "agy-version": () => {
+          throw new Error("spawn agy ENOENT");
+        },
+        "mise-version": "mise 2026.3.0\n",
+        "agy-version-mise": "agy 1.7.0\n",
+        "agy-models": () => {
+          throw new Error("spawn agy ENOENT");
+        },
+        "agy-models-mise": [
+          "gemini-4-pro-mise\tGemini 4 Pro (Mise)\tauto\tlow,medium,high\tmedium",
+          "",
+        ].join("\n"),
+      },
+      onSpawn: (spawnId) => {
+        if (failAcpProbe) {
+          throw new Error(`Probe failed for ${spawnId}`);
+        }
+        return {
+          handlers: {
+            "session/new": () => ({
+              sessionId: "sess-mise-probe",
+              configOptions: [
+                {
+                  id: "model",
+                  category: "model",
+                  currentValue: "gemini-4-pro-mise",
+                  options: [{ value: "gemini-4-pro-mise", name: "Gemini 4 Pro (Mise)" }],
+                },
+              ],
+            }),
+          },
+        };
+      },
+    });
+
+    try {
+      await plugin.apply(harness.ctx);
+      const agentType = harness.getRegisteredType<AntigravityConfig>("antigravity");
+
+      await agentType.provider!.check();
+      assert.equal(agentType.provider!.snapshot().readiness, "ready");
+      assert.equal(harness.spawns[0].id, "agy-mise");
+      assert.ok(harness.runCommandCalls.some((c) => c.id === "agy-version-mise"));
+
+      // Clear model cache via Recheck while ACP probe fails -> falls back to agy-models-mise TSV
+      failAcpProbe = true;
+      await agentType.provider!.check();
+      const modelsResp = await agentType.models!(
+        createFakeAgent(agentType.defaults().config),
+      );
+      assert.equal(modelsResp.models[0]?.id, "gemini-4-pro-mise");
+      assert.ok(harness.runCommandCalls.some((c) => c.id === "agy-models-mise"));
+    } finally {
+      await harness.dispose();
+    }
+  });
 });

@@ -397,6 +397,22 @@ describe("Live Activity Transcript Recording & Viewer", () => {
             const mcpUrl = harness.mcpServers[harness.mcpServers.length - 1].url;
             peer.emitSessionUpdate(sessionId, {
               sessionUpdate: "tool_call",
+              toolCallId: "call-mcp-send-err",
+              name: "mcp_buzz_send",
+              title: "Run mcp_buzz_send",
+              kind: "other",
+              status: "in_progress",
+              rawInput: { text: "Failed post attempt", toolSummary: "Send reply" },
+            });
+            peer.emitSessionUpdate(sessionId, {
+              sessionUpdate: "tool_call_update",
+              toolCallId: "call-mcp-send-err",
+              status: "completed",
+              rawOutput: { isError: true, error: "channel archived" },
+            });
+
+            peer.emitSessionUpdate(sessionId, {
+              sessionUpdate: "tool_call",
               toolCallId: "call-mcp-send",
               name: "mcp_buzz_send",
               title: "Run mcp_buzz_send",
@@ -470,10 +486,21 @@ describe("Live Activity Transcript Recording & Viewer", () => {
 
     const mcpTurn = transcript.turns[2];
     assert.equal(mcpTurn.outcome, "completed");
+    assert.equal(
+      mcpTurn.items.some((i) => i.type === "tool" && i.toolCallId === "call-mcp-send"),
+      false,
+      "Completed non-error send must replace its ToolItem rather than rendering twice",
+    );
     assert.ok(
       mcpTurn.items.some(
-        (i) => i.type === "tool" && i.toolCallId === "call-mcp-send" && i.status === "completed",
+        (i) => i.type === "tool" && i.toolCallId === "call-mcp-send-err" && i.status === "completed",
       ),
+      "Errored send (rawOutput.isError) must stay as a ToolItem",
+    );
+    assert.equal(
+      mcpTurn.items.some((i) => i.type === "message" && i.text === "Failed post attempt"),
+      false,
+      "Errored send must not be marked posted",
     );
     assert.ok(
       mcpTurn.items.some(
@@ -773,5 +800,436 @@ describe("Live Activity Transcript Recording & Viewer", () => {
     const fallbackText = JSON.stringify(fallbackVNode);
     assert.match(fallbackText, /unavailable/i);
     assert.match(fallbackText, /1 recent Antigravity turn is recorded/i);
+  });
+
+  it("extracts <buzz-event> prompt text/author, normalizes Buzz MCP tool titles, captures messageId from MCP and kit.reply, and drops action correlation after steering", async (t) => {
+    const plugin = await loadPlugin();
+    const sentHexId = "a".repeat(64);
+    const fallbackHexId = "b".repeat(64);
+    const ownerHex = "c".repeat(64);
+    const event1Id = "1".repeat(64);
+    const steerEventId = "2".repeat(64);
+
+    let turnIndex = 0;
+    let resolvePrompt1!: (res: unknown) => void;
+    let activePeer!: import("./helpers/fake-acp-peer.ts").FakeAcpPeer;
+
+    const harness = createFakeBuzzContext({
+      mcpToolHandler: async (message) => {
+        const rpc = message as { id?: unknown; method?: string; params?: Record<string, unknown> };
+        if (rpc.id === undefined || rpc.id === null) return undefined;
+        if (rpc.method === "initialize") {
+          return {
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: { protocolVersion: "2025-11-25", capabilities: { tools: {} } },
+          };
+        }
+        if (rpc.method === "tools/call" && rpc.params?.name === "send") {
+          return {
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: { content: [{ type: "text", text: `sent ${sentHexId}` }] },
+          };
+        }
+        return {
+          jsonrpc: "2.0",
+          id: rpc.id,
+          result: { content: [{ type: "text", text: "ok" }] },
+        };
+      },
+      harnessOverrides: {
+        turnPrompt: async (delivery, conversation, opts) => {
+          const ev =
+            delivery.trigger.type === "mention"
+              ? delivery.trigger.event
+              : { id: "wake", pubkey: ownerHex, content: "wake" };
+          const tag = opts?.cursor
+            ? "new-message-arrived-while-you-were-working"
+            : "buzz-event";
+          const record = JSON.stringify({
+            id: ev.id,
+            pubkey: ev.pubkey,
+            display_name: "Alice",
+          });
+          const body = `${record}\nRequest: ${JSON.stringify(ev.content)}`;
+          return {
+            text: `<context>\nChannel: #dev-chat (#${conversation.channel})\nScope: thread\n</context>\n<${tag}>\n${body}\n</${tag}>`,
+            cursor: `cur-${ev.id}`,
+            restore: () => {},
+          };
+        },
+        reply: async (agent, conversation, text, options) => {
+          const ev = await agent.publish({ kind: 9, content: text, tags: [] });
+          harness.replies.push({
+            agent: { ...agent, publish: async () => ev },
+            conversation,
+            text,
+            options,
+          });
+        },
+      },
+      onSpawn: () => ({
+        handlers: {
+          "session/prompt": async (params, _req, peer) => {
+            activePeer = peer;
+            const sessionId = String(params.sessionId);
+            turnIndex += 1;
+            if (turnIndex === 1) {
+              peer.emitSessionUpdate(sessionId, {
+                sessionUpdate: "tool_call",
+                toolCallId: "native-call-list",
+                name: "mcp_buzz_channel_list",
+                title: "Run mcp_buzz_channel_list",
+                kind: "other",
+                status: "completed",
+                rawOutput: { ok: true },
+              });
+              return await new Promise((resolve) => {
+                resolvePrompt1 = resolve;
+              });
+            }
+            if (turnIndex === 2) {
+              const mcpUrl = harness.mcpServers[harness.mcpServers.length - 1].url;
+              peer.emitSessionUpdate(sessionId, {
+                sessionUpdate: "tool_call",
+                toolCallId: "steered-send",
+                name: "mcp_buzz_send",
+                title: "Run mcp_buzz_send",
+                kind: "other",
+                status: "in_progress",
+                rawInput: { text: "Posted after steer" },
+              });
+              await harness.invokeMcp(mcpUrl, {
+                jsonrpc: "2.0",
+                id: 9,
+                method: "tools/call",
+                params: { name: "send", arguments: { text: "Posted after steer" } },
+              });
+              peer.emitSessionUpdate(sessionId, {
+                sessionUpdate: "tool_call_update",
+                toolCallId: "steered-send",
+                status: "completed",
+                rawOutput: { ok: true },
+              });
+              resolvePrompt1({ stopReason: "end_turn" });
+              return { stopReason: "end_turn" };
+            }
+            peer.emitSessionUpdate(sessionId, {
+              sessionUpdate: "tool_call",
+              toolCallId: "next-turn-tool",
+              name: "read_file",
+              title: "Read README.md",
+              kind: "read",
+              status: "completed",
+            });
+            peer.emitSessionUpdate(sessionId, {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Fallback answer text" },
+            });
+            return { stopReason: "end_turn" };
+          },
+        },
+      }),
+    });
+    t.after(async () => {
+      await harness.dispose();
+    });
+
+    await plugin.apply(harness.ctx);
+    const agentType = harness.getRegisteredType<AntigravityConfig>("antigravity");
+    const config = agentType.defaults().config;
+
+    const handle = createFakeAgentHandle({
+      owner: ownerHex,
+      publish: async (event) => ({
+        id: fallbackHexId,
+        pubkey: "agent-pubkey-1",
+        created_at: 1000,
+        kind: event.kind,
+        tags: event.tags,
+        content: event.content,
+        sig: "sig",
+      }),
+    });
+
+    const d1 = createFakeDelivery(config, {
+      agent: handle,
+      channelId: "chan-dev-1234",
+      rootId: "root-1",
+      eventId: event1Id,
+      authorPubkey: ownerHex,
+      content: "Check status please",
+    });
+    await agentType.run!(d1.delivery);
+    await harness.spawns[0].peer.waitForRequest("session/prompt");
+
+    assert.deepEqual(d1.actions, [{ eventId: "native-call-list" }]);
+
+    const dSteer = createFakeDelivery(config, {
+      agent: handle,
+      channelId: "chan-dev-1234",
+      rootId: "root-1",
+      eventId: steerEventId,
+      authorPubkey: ownerHex,
+      content: "Actually send reply",
+    });
+    await agentType.run!(dSteer.delivery);
+    await d1.workingPromises[0];
+    await dSteer.workingPromises[0];
+
+    assert.equal(d1.actions.length, 1);
+    assert.equal(dSteer.actions.length, 0);
+
+    const d2 = createFakeDelivery(config, {
+      agent: handle,
+      channelId: "chan-other",
+      rootId: "root-2",
+      eventId: "3".repeat(64),
+      authorPubkey: ownerHex,
+      content: "Fallback turn",
+    });
+    await agentType.run!(d2.delivery);
+    await d2.workingPromises[0];
+    assert.deepEqual(d2.actions, [{ eventId: "next-turn-tool" }]);
+
+    void activePeer;
+    const props = renderActivityTranscriptProps(agentType, createFakeAgent(config));
+    const transcript = await props.read(new AbortController().signal);
+    assert.ok(transcript && transcript.turns.length === 2);
+
+    const turn1 = transcript.turns[0];
+    assert.deepEqual(turn1.triggeringEventIds, [event1Id, steerEventId]);
+    const initialPrompt = turn1.items.find((i) => i.type === "prompt" && !i.steer);
+    assert.ok(initialPrompt && initialPrompt.type === "prompt");
+    assert.equal(initialPrompt.text, "Check status please");
+    assert.equal(initialPrompt.author, "Alice");
+    assert.equal(initialPrompt.authorPubkey, ownerHex);
+    assert.ok(initialPrompt.sections.some((s) => s.tag === "buzz-event"));
+
+    const channelListTool = turn1.items.find(
+      (i) => i.type === "tool" && i.toolCallId === "native-call-list",
+    );
+    assert.ok(channelListTool && channelListTool.type === "tool");
+    assert.equal(channelListTool.title, "mcp__buzz__channel_list");
+    assert.equal(channelListTool.kind, "other");
+
+    const steerPrompt = turn1.items.find((i) => i.type === "prompt" && i.steer);
+    assert.ok(steerPrompt && steerPrompt.type === "prompt");
+    assert.equal(steerPrompt.text, "Actually send reply");
+    assert.equal(steerPrompt.author, "Alice");
+
+    const postedMsg = turn1.items.find((i) => i.type === "message" && i.posted);
+    assert.ok(postedMsg && postedMsg.type === "message");
+    assert.equal(postedMsg.messageId, sentHexId);
+    assert.equal(postedMsg.text, "Posted after steer");
+
+    const turn2 = transcript.turns[1];
+    const fallbackMsg = turn2.items.find((i) => i.type === "message" && i.posted);
+    assert.ok(fallbackMsg && fallbackMsg.type === "message");
+    assert.equal(fallbackMsg.messageId, fallbackHexId);
+    assert.equal(fallbackMsg.text, "Fallback answer text");
+  });
+
+  it("renders Buzz 1.0.11 per-conversation Activity directory with Subview drill-down, View activity focus/close, and conversation-scoped read/readLatest", async (t) => {
+    const plugin = await loadPlugin();
+
+    function findNodes(
+      root: unknown,
+      predicate: (node: FakeVNode) => boolean,
+    ): FakeVNode[] {
+      const matches: FakeVNode[] = [];
+      const visit = (node: unknown) => {
+        if (!node || typeof node !== "object") return;
+        if (Array.isArray(node)) {
+          for (const child of node) visit(child);
+          return;
+        }
+        const vnode = node as Partial<FakeVNode>;
+        if (vnode.$$type === "fake-element") {
+          if (predicate(vnode as FakeVNode)) matches.push(vnode as FakeVNode);
+          visit(vnode.children);
+          if (vnode.props?.children) visit(vnode.props.children);
+        }
+      };
+      visit(root);
+      return matches;
+    }
+
+    const harness = createFakeBuzzContext({
+      capabilities: { subviewUi: true },
+    });
+    t.after(async () => {
+      await harness.dispose();
+    });
+
+    const stateSlots: unknown[] = [];
+    const effectCleanups: Array<(() => void) | undefined> = [];
+    const effectDeps: Array<readonly unknown[] | undefined> = [];
+    let hookIndex = 0;
+    let effectIndex = 0;
+    let currentRenderFn: (() => FakeVNode) | undefined;
+    let latestTree!: FakeVNode;
+
+    let rendering = false;
+    let needsRerender = false;
+    const runRender = (fn: () => FakeVNode): FakeVNode => {
+      let result!: FakeVNode;
+      for (let pass = 0; pass < 25; pass++) {
+        needsRerender = false;
+        rendering = true;
+        hookIndex = 0;
+        effectIndex = 0;
+        try {
+          result = fn();
+        } finally {
+          rendering = false;
+        }
+        if (!needsRerender) break;
+      }
+      return result;
+    };
+
+    const hookReact = {
+      ...harness.ctx.react,
+      useState<T>(initial: T | (() => T)) {
+        const idx = hookIndex++;
+        if (!(idx in stateSlots)) {
+          stateSlots[idx] = typeof initial === "function" ? (initial as () => T)() : initial;
+        }
+        const setState = (next: T | ((prev: T) => T)) => {
+          const prev = stateSlots[idx] as T;
+          const resolved = typeof next === "function" ? (next as (p: T) => T)(prev) : next;
+          if (Object.is(resolved, prev)) return;
+          stateSlots[idx] = resolved;
+          if (rendering) {
+            needsRerender = true;
+          } else if (currentRenderFn) {
+            latestTree = runRender(currentRenderFn);
+          }
+        };
+        return [stateSlots[idx] as T, setState];
+      },
+      useEffect(effect: () => void | (() => void), deps?: readonly unknown[]) {
+        const idx = effectIndex++;
+        const prevDeps = effectDeps[idx];
+        const changed =
+          !prevDeps ||
+          !deps ||
+          deps.length !== prevDeps.length ||
+          deps.some((d, i) => !Object.is(d, prevDeps[i]));
+        if (changed) {
+          effectCleanups[idx]?.();
+          effectDeps[idx] = deps;
+          const cleanup = effect();
+          effectCleanups[idx] = typeof cleanup === "function" ? cleanup : undefined;
+        }
+      },
+    };
+
+    (harness.ctx as { react: unknown }).react = hookReact;
+    await plugin.apply(harness.ctx);
+
+    const agentType = harness.getRegisteredType<AntigravityConfig>("antigravity");
+    const config = agentType.defaults().config;
+
+    const dChanA = createFakeDelivery(config, {
+      channelId: "chan-alpha",
+      rootId: "thread-1",
+      content: "Alpha task",
+    });
+    await agentType.run!(dChanA.delivery);
+    await dChanA.workingPromises[0];
+
+    const dChanB = createFakeDelivery(config, {
+      channelId: "chan-beta",
+      rootId: "thread-2",
+      content: "Beta task",
+    });
+    await agentType.run!(dChanB.delivery);
+    await dChanB.workingPromises[0];
+
+    const tab = agentType.tabs!.find((item) => item.role === "activity")!;
+    const ActivityTab = tab.component as (
+      props: AgentViewProps<AntigravityConfig>,
+    ) => unknown;
+    const agent = createFakeAgent(config);
+
+    let doneCalls = 0;
+    let closeCalls = 0;
+    let viewProps: AgentViewProps<AntigravityConfig> = {
+      agent,
+      conversation: { channelId: "chan-alpha", rootId: "thread-1" },
+      initialTranscript: {
+        opening: 1,
+        done: () => {
+          doneCalls += 1;
+        },
+      },
+      close: () => {
+        closeCalls += 1;
+      },
+      save: async () => {},
+    };
+
+    currentRenderFn = () => ActivityTab(viewProps) as FakeVNode;
+    latestTree = runRender(currentRenderFn);
+    // Allow ensureHydrated promise to settle.
+    await new Promise((r) => setTimeout(r, 0));
+    latestTree = runRender(currentRenderFn);
+
+    assert.ok(doneCalls >= 1, "useOpenTranscript must complete initialTranscript.done()");
+    const subviewType = harness.ctx.agents.ui!.Subview;
+    const transcriptType = harness.ctx.agents.ui!.Transcript;
+
+    const subviewsInitial = findNodes(latestTree, (n) => n.type === subviewType);
+    assert.equal(subviewsInitial.length, 1, "initialTranscript must auto-open Subview for current thread");
+
+    const transcriptPanel = findNodes(subviewsInitial[0], (n) => n.type === transcriptType)[0];
+    assert.ok(transcriptPanel);
+    const tpProps = transcriptPanel.props as unknown as TranscriptProps<Transcript>;
+    assert.equal(tpProps.readKey, `antigravity:${agent.key}:chan-alpha/thread-1`);
+
+    const alphaTranscript = await tpProps.read(new AbortController().signal);
+    assert.ok(alphaTranscript && alphaTranscript.turns.length === 1);
+    assert.equal(alphaTranscript.turns[0].channelId, "chan-alpha");
+    assert.equal(alphaTranscript.turns[0].threadRootId, "thread-1");
+
+    const onBack = subviewsInitial[0].props.onBack as (opts?: { keepOwner?: boolean }) => void;
+    onBack();
+    assert.equal(closeCalls, 1, "closing an initialTranscript Subview must call close()");
+
+    // Without initialTranscript, list shows both current thread & recent conversations and opens Subview on click.
+    viewProps = {
+      agent,
+      conversation: { channelId: "chan-alpha", rootId: "thread-1" },
+      save: async () => {},
+    };
+    latestTree = runRender(currentRenderFn);
+    const renderedText = JSON.stringify(latestTree);
+    assert.match(renderedText, /This thread/);
+    assert.match(renderedText, /Recent conversations/);
+
+    const betaButton = findNodes(
+      latestTree,
+      (n) =>
+        typeof n.props?.["aria-label"] === "string" &&
+        n.props["aria-label"].includes("View transcript:") &&
+        n.props["aria-label"].includes("thread-2"),
+    )[0];
+    assert.ok(betaButton, "Recent conversations must include View transcript button for chan-beta/thread-2");
+    (betaButton.props.onClick as () => void)();
+
+    const subviewsClicked = findNodes(latestTree, (n) => n.type === subviewType);
+    assert.equal(subviewsClicked.length, 1);
+    const betaTpProps = findNodes(
+      subviewsClicked[0],
+      (n) => n.type === transcriptType,
+    )[0].props as unknown as TranscriptProps<Transcript>;
+    const betaTranscript = await betaTpProps.read(new AbortController().signal);
+    assert.ok(betaTranscript && betaTranscript.turns.length === 1);
+    assert.equal(betaTranscript.turns[0].channelId, "chan-beta");
+
+    for (const cleanup of effectCleanups) cleanup?.();
   });
 });

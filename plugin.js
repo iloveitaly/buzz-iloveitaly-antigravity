@@ -23,6 +23,20 @@ async function resolveWorkspaceDir(host, workspace, options = { create: true }) 
 	}
 	return await host.resolveDirectory(workspace, { create });
 }
+async function resolveConversationWorkspaces(ctx, agentKey, place, configuredWorkspace) {
+	const agentWorkspace = await resolveWorkspaceDir(ctx.host, configuredWorkspace, { create: true });
+	const trimmedFolder = (place && typeof ctx.agents.conversationFolder === "function" ? ctx.agents.conversationFolder(agentKey, place) : void 0)?.trim();
+	if (!trimmedFolder) return {
+		cwd: agentWorkspace,
+		agentWorkspace,
+		hasConversationFolder: false
+	};
+	return {
+		cwd: await resolveWorkspaceDir(ctx.host, trimmedFolder, { create: false }),
+		agentWorkspace,
+		hasConversationFolder: true
+	};
+}
 function slotKeyFor(agentKey, conversationKey) {
 	return `${agentKey}\0${conversationKey}`;
 }
@@ -39,11 +53,20 @@ function isDesktopUnavailableError(error) {
 	const message = error instanceof Error ? error.message : String(error);
 	return /desktop only|requires.*desktop|not available in browser|tauri.*unavailable|host.*unavailable/i.test(message);
 }
+function isTimeoutAbort(signal) {
+	if (!signal.aborted) return false;
+	const reason = signal.reason;
+	return typeof reason === "object" && reason !== null && "name" in reason && reason.name === "TimeoutError";
+}
 // src/acp-bridge.ts
+/** Bounds startup and session lifecycle RPCs (`initialize`, `session/new`, `session/resume`, `session/load`, `session/set_config_option`) to tolerate slow cold starts or token refreshes without hanging indefinitely; does not apply to `session/prompt`. */
 var LIFECYCLE_RPC_TIMEOUT_MS = 6e4;
+/** Best-effort grace window for local `session/close` cleanup during turn/probe teardown so shutdown never stalls. */
 var SESSION_CLOSE_TIMEOUT_MS = 5e3;
+/** Grace period after sending `session/cancel` before force-rejecting an in-flight `session/prompt`, ensuring user Stop settles promptly even if `agy` is wedged. */
 var CANCEL_GRACE_TIMEOUT_MS = 5e3;
-var IDLE_FRONT_PROCESS_TIMEOUT_MS = 3e5;
+/** Idle eviction delay for `AcpBridgePool` when `activeTurns === 0`; keeps a warm `agy acp` process across back-and-forth turns while freeing RAM and Buzz's 64-process cap when unused (never interrupts active turns or loses persisted sessions). */
+var IDLE_FRONT_PROCESS_TIMEOUT_MS = 9e5;
 var MAX_STDOUT_LINE_BUFFER_BYTES = 4194304;
 var STRIPPED_BUZZ_ENV = {
 	BUZZ_PRIVATE_KEY: null,
@@ -86,6 +109,19 @@ function isMetaRejectionError(error) {
 	if (error.code === -32602) return true;
 	return /_meta|systemPrompt|system\s*prompt|invalid params|unsupported/i.test(error.message);
 }
+var miseAvailabilityCache = /* @__PURE__ */ new WeakMap();
+/**
+* Checks once per `Host` whether `mise` is available via `mise-version`.
+* Cached per host instance so subsequent turns do not re-run the check.
+*/
+function detectMise(host) {
+	if (typeof host.runCommand !== "function") return Promise.resolve(false);
+	const existing = miseAvailabilityCache.get(host);
+	if (existing) return existing;
+	const probe = host.runCommand("mise-version").then((output) => typeof output === "string" && output.trim().length > 0).catch(() => false);
+	miseAvailabilityCache.set(host, probe);
+	return probe;
+}
 var AcpClient = class AcpClient {
 	proc;
 	lineBuffer = "";
@@ -113,7 +149,16 @@ var AcpClient = class AcpClient {
 		const args = [];
 		if (options.sandbox) args.push("--sandbox");
 		if (options.includeDefaultCustomizations === false) args.push("--include-default-customizations=false");
-		const proc = await host.spawn("agy", {
+		if (options.additionalDirs) {
+			const seenDirs = /* @__PURE__ */ new Set();
+			for (const rawDir of options.additionalDirs) {
+				const dir = rawDir.trim();
+				if (!dir || dir === options.cwd || seenDirs.has(dir)) continue;
+				seenDirs.add(dir);
+				args.push("--add-dir", dir);
+			}
+		}
+		const spawnOptions = {
 			args,
 			...options.cwd ? { cwd: options.cwd } : {},
 			env: STRIPPED_BUZZ_ENV,
@@ -125,7 +170,14 @@ var AcpClient = class AcpClient {
 				if (clientRef) clientRef.handleStderr(chunk);
 				else earlyStderr.push(chunk);
 			}
-		});
+		};
+		let proc;
+		if (options.useMise !== false && await detectMise(host)) try {
+			proc = await host.spawn("agy-mise", spawnOptions);
+		} catch {
+			proc = await host.spawn("agy", spawnOptions);
+		}
+		else proc = await host.spawn("agy", spawnOptions);
 		const client = new AcpClient(proc);
 		clientRef = client;
 		for (const chunk of earlyStderr) client.handleStderr(chunk);
@@ -454,8 +506,25 @@ var AcpClient = class AcpClient {
 		this.pending.clear();
 	}
 };
-function poolKeyFor(agentKey, sandbox, includeDefaultCustomizations, cwd) {
-	return `${agentKey}:${sandbox ? "sandbox" : "full"}:${includeDefaultCustomizations ? "default-cust" : "workspace-only"}:${cwd ?? ""}`;
+function normalizeAdditionalDirs(dirs, cwd) {
+	if (!dirs || dirs.length === 0) return [];
+	const unique = /* @__PURE__ */ new Set();
+	for (const raw of dirs) {
+		const trimmed = raw.trim();
+		if (!trimmed || trimmed === cwd) continue;
+		unique.add(trimmed);
+	}
+	return Array.from(unique).sort();
+}
+function poolKeyFor(agentKey, sandbox, includeDefaultCustomizations, cwd, homeWorkspace, additionalDirs = []) {
+	return JSON.stringify([
+		agentKey,
+		sandbox ? "sandbox" : "full",
+		includeDefaultCustomizations ? "default-cust" : "workspace-only",
+		cwd ?? "",
+		homeWorkspace ?? "",
+		additionalDirs
+	]);
 }
 var AcpBridgePool = class {
 	host;
@@ -467,10 +536,13 @@ var AcpBridgePool = class {
 		this.host = host;
 		this.idleTimeoutMs = idleTimeoutMs;
 	}
-	async acquire(agentKey, sandbox, cwd, includeDefaultCustomizations = true) {
+	async acquire(agentKey, sandbox, cwd, includeDefaultCustomizations = true, options) {
 		if (this.disposed) throw new Error(DISPOSED_RUNTIME_ERROR);
-		const poolKey = poolKeyFor(agentKey, sandbox, includeDefaultCustomizations, cwd);
-		const superseded = Array.from(this.entries.values()).filter((existing) => existing.agentKey === agentKey && existing.poolKey !== poolKey);
+		const homeWorkspace = options?.homeWorkspace ?? cwd;
+		const normalizedDirs = normalizeAdditionalDirs(options?.additionalDirs, cwd);
+		const additionalDirsKey = JSON.stringify(normalizedDirs);
+		const poolKey = poolKeyFor(agentKey, sandbox, includeDefaultCustomizations, cwd, homeWorkspace, normalizedDirs);
+		const superseded = Array.from(this.entries.values()).filter((existing) => existing.agentKey === agentKey && (existing.sandbox !== sandbox || existing.includeDefaultCustomizations !== includeDefaultCustomizations || existing.homeWorkspace !== homeWorkspace));
 		if (superseded.length > 0) await Promise.all(superseded.map((existing) => this.drainOrKillEntry(existing)));
 		if (this.disposed) throw new Error(DISPOSED_RUNTIME_ERROR);
 		let entry;
@@ -485,11 +557,18 @@ var AcpBridgePool = class {
 			break;
 		}
 		if (!entry) {
+			const idleForAgent = Array.from(this.entries.values()).filter((existing) => existing.agentKey === agentKey && existing.poolKey !== poolKey && !existing.disposed && !existing.draining && existing.activeTurns === 0).sort((a, b) => a.createdAt - b.createdAt);
+			const excessCount = idleForAgent.length - 3;
+			if (excessCount > 0) await Promise.all(idleForAgent.slice(0, excessCount).map((stale) => this.forceKillEntry(stale)));
+			if (this.disposed) throw new Error(DISPOSED_RUNTIME_ERROR);
 			const created = {
 				poolKey,
 				agentKey,
 				sandbox,
 				includeDefaultCustomizations,
+				homeWorkspace,
+				additionalDirsKey,
+				createdAt: Date.now(),
 				ready: Promise.resolve(void 0),
 				activeTurns: 0,
 				draining: false,
@@ -499,7 +578,9 @@ var AcpBridgePool = class {
 				const client = await AcpClient.spawn(this.host, {
 					sandbox,
 					includeDefaultCustomizations,
-					cwd
+					cwd,
+					...normalizedDirs.length > 0 ? { additionalDirs: normalizedDirs } : {},
+					useMise: true
 				});
 				try {
 					await client.initialize();
@@ -691,12 +772,49 @@ var DEFAULT_CONFIG = {
 var SKILL_FOLDERS = ["~/.gemini/config/skills", "~/.agents/skills"];
 var PROTECTION_UNAVAILABLE = "Antigravity runs as an external harness and cannot enforce Buzz's native protected-agent containment. Use Antigravity's built-in OS sandbox setting for unprotected agents instead.";
 var MIGRATION_WARNING = "Switching to Antigravity starts fresh Antigravity sessions; prior harness conversation history is not transferred, and model/thinking selections reset to Antigravity defaults.";
-var HANDOVER_TIMEOUT_MS = 12e4;
+/**
+* Buzz's maximum allowed `timeoutMs` (`TIMEOUT_LIMIT_MS` = 30m); bounds only
+* pre-handover steps (such as waiting for compaction) before `workingUntil(done)`.
+* Once handed over, active and queued turns ignore `TimeoutError` and have no execution timeout.
+*/
+var HANDOVER_TIMEOUT_MS = 18e5;
 var SYNCED_SETTINGS_SCHEMA = {
 	model: "string",
 	effort: "string",
 	scope: ["thread", "channel"]
 };
+function routeOfModel(model) {
+	const value = model?.trim();
+	return value?.startsWith("route:") ? value.slice(6) || void 0 : void 0;
+}
+function isRouteModel(model) {
+	return routeOfModel(model) !== void 0;
+}
+function launchModelForConfig(model) {
+	const trimmed = model.trim();
+	return isRouteModel(trimmed) ? "" : trimmed;
+}
+function resolveTurnModelAndEffort(params) {
+	const deliveryModel = params.deliveryModel.trim();
+	const deliveryEffort = params.deliveryEffort.trim();
+	const routedModel = !deliveryModel ? launchModelForConfig(params.routedModel ?? "") : "";
+	const routedEffort = !deliveryEffort && (!deliveryModel || routedModel === deliveryModel) ? params.routedEffort?.trim() || "" : "";
+	const inheritedStickyModel = launchModelForConfig(params.inheritedStickyModel);
+	const inheritedStickyEffort = inheritedStickyModel ? params.inheritedStickyEffort.trim() : "";
+	const configModel = launchModelForConfig(params.configModel);
+	const configEffort = configModel ? params.configEffort.trim() : "";
+	const providerDefaultModel = launchModelForConfig(params.providerDefaults?.model ?? "");
+	const stickyModel = deliveryModel || inheritedStickyModel;
+	const stickyEffort = deliveryEffort || (!deliveryModel || deliveryModel === inheritedStickyModel ? inheritedStickyEffort : "");
+	const turnPickModel = deliveryModel || routedModel;
+	const explicitModel = turnPickModel || stickyModel || configModel;
+	return {
+		stickyModel,
+		stickyEffort,
+		desiredModel: explicitModel || providerDefaultModel,
+		desiredEffort: deliveryEffort || (!turnPickModel || !routedModel || turnPickModel === routedModel ? routedEffort : "") || (!turnPickModel || !stickyModel || turnPickModel === stickyModel ? stickyEffort : "") || (!turnPickModel && !stickyModel || !configModel || (turnPickModel || stickyModel) === configModel ? configEffort : "") || (!explicitModel || explicitModel === providerDefaultModel ? params.providerDefaults?.effort.trim() || "" : "")
+	};
+}
 function isValidWorkspace(value) {
 	if (typeof value !== "string") return false;
 	const trimmed = value.trim();
@@ -1057,6 +1175,7 @@ function createAntigravityProvider(ctx) {
 	let disposed = false;
 	let hasChecked = false;
 	let versionText = null;
+	let useMiseFallback = false;
 	let checkSeq = 0;
 	let cachedCatalog = null;
 	let lastDiscoveryFailureAt = 0;
@@ -1113,7 +1232,8 @@ function createAntigravityProvider(ctx) {
 		const client = await AcpClient.spawn(ctx.host, {
 			sandbox,
 			includeDefaultCustomizations: true,
-			cwd
+			cwd,
+			useMise: useMiseFallback
 		});
 		if (disposed) {
 			await client.kill();
@@ -1148,6 +1268,7 @@ function createAntigravityProvider(ctx) {
 		const seq = ++checkSeq;
 		cachedCatalog = null;
 		lastDiscoveryFailureAt = 0;
+		useMiseFallback = false;
 		if (!isDesktopHost(ctx, { requireRunCommand: true })) {
 			setSnapshot({
 				readiness: "attention",
@@ -1175,7 +1296,26 @@ function createAntigravityProvider(ctx) {
 			});
 			return;
 		}
-		const parsedVersion = versionOutput?.split(/\r?\n/).map((line) => line.trim()).find((line) => line.length > 0);
+		let parsedVersion = versionOutput?.split(/\r?\n/).map((line) => line.trim()).find((line) => line.length > 0);
+		if (!parsedVersion && !desktopUnavailable && await detectMise(ctx.host)) try {
+			const miseParsedVersion = (await ctx.host.runCommand("agy-version-mise"))?.split(/\r?\n/).map((line) => line.trim()).find((line) => line.length > 0);
+			if (miseParsedVersion) {
+				parsedVersion = miseParsedVersion;
+				useMiseFallback = true;
+			}
+		} catch (err) {
+			if (isDesktopUnavailableError(err)) desktopUnavailable = true;
+		}
+		if (disposed || seq !== checkSeq) return;
+		if (desktopUnavailable) {
+			versionText = null;
+			setSnapshot({
+				readiness: "attention",
+				attentionLabel: "Buzz Desktop required",
+				attentionDescription: DESKTOP_ONLY_GUIDANCE
+			});
+			return;
+		}
 		if (!parsedVersion) {
 			versionText = null;
 			setSnapshot({
@@ -1235,17 +1375,30 @@ function createAntigravityProvider(ctx) {
 				if (inFlightProbe === probePromise) inFlightProbe = null;
 			}
 		}
-		if (!disposed && typeof ctx.host?.runCommand === "function") try {
-			const tsvOutput = await ctx.host.runCommand("agy-models");
-			if (tsvOutput) {
-				const catalog = parseAgyModelsTsv(tsvOutput);
-				if (catalog.models.length > 0) {
-					cacheCatalog(catalog, "tsv");
-					lastDiscoveryFailureAt = 0;
-					return buildAgentModelsResponse(catalog, agent, currentDefaults);
-				}
+		if (!disposed && typeof ctx.host?.runCommand === "function") {
+			const commands = useMiseFallback ? ["agy-models-mise", "agy-models"] : ["agy-models"];
+			const tryTsvCommand = async (commandId) => {
+				try {
+					const tsvOutput = await ctx.host.runCommand(commandId);
+					if (tsvOutput) {
+						const catalog = parseAgyModelsTsv(tsvOutput);
+						if (catalog.models.length > 0) {
+							cacheCatalog(catalog, "tsv");
+							lastDiscoveryFailureAt = 0;
+							return buildAgentModelsResponse(catalog, agent, currentDefaults);
+						}
+					}
+				} catch {}
+			};
+			for (const commandId of commands) {
+				const result = await tryTsvCommand(commandId);
+				if (result) return result;
 			}
-		} catch {}
+			if (!useMiseFallback && !disposed && await detectMise(ctx.host)) {
+				const result = await tryTsvCommand("agy-models-mise");
+				if (result) return result;
+			}
+		}
 		return buildAgentModelsResponse({
 			defaultCurrent: "",
 			models: []
@@ -1305,16 +1458,34 @@ function basenameOf(filePath) {
 	const lastSlash = normalized.lastIndexOf("/");
 	return (lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized) || normalized;
 }
-function normalizeToolName(update) {
+var BUZZ_TOOL_PREFIX_RE = /^(?:mcp__buzz__|mcp_buzz_|buzz__+|buzz\.|buzz:\s*)(.+)$/i;
+var BUZZ_EXACT_TOOL_RE = /^(?:run\s+)?(?:mcp_+buzz_+|buzz__+|buzz\.|buzz:\s*)([a-z][a-z0-9_]*)$/i;
+function normalizeToolStep(update) {
 	let raw = nonEmptyString(update.name) ?? nonEmptyString(update.title) ?? nonEmptyString(update.kind) ?? "tool";
 	raw = raw.replace(/^run\s+/i, "").trim();
+	const buzzMatch = BUZZ_TOOL_PREFIX_RE.exec(raw);
+	if (buzzMatch) return {
+		tool: buzzMatch[1],
+		origin: "buzz"
+	};
 	const doublePrefix = /^mcp__[^_]+__(.+)$/i.exec(raw);
-	if (doublePrefix) return doublePrefix[1];
-	const buzzPrefix = /^mcp_buzz_(.+)$/i.exec(raw);
-	if (buzzPrefix) return buzzPrefix[1];
+	if (doublePrefix) return { tool: doublePrefix[1] };
 	const singlePrefix = /^mcp_[^_]+_(.+)$/i.exec(raw);
-	if (singlePrefix) return singlePrefix[1];
-	return raw;
+	if (singlePrefix) return { tool: singlePrefix[1] };
+	return { tool: raw };
+}
+function normalizeToolName(update) {
+	return normalizeToolStep(update).tool;
+}
+/** Formats Buzz MCP tool names as `mcp__buzz__<tool>` so host ActivityTranscript renders readable titles. */
+function formatTranscriptToolTitle(update, fallbackTitle) {
+	const candidates = [nonEmptyString(update.name), nonEmptyString(update.title)];
+	for (const candidate of candidates) {
+		if (!candidate) continue;
+		const match = BUZZ_EXACT_TOOL_RE.exec(candidate.trim());
+		if (match) return `mcp__buzz__${match[1].toLowerCase()}`;
+	}
+	return nonEmptyString(update.title) ?? (nonEmptyString(update.name) && (!fallbackTitle || fallbackTitle === "tool") ? normalizeToolName(update) : void 0) ?? fallbackTitle ?? "tool";
 }
 function extractToolTarget(update) {
 	const input = isRecord(update.rawInput) ? update.rawInput : isRecord(update.args) ? update.args : void 0;
@@ -1362,12 +1533,12 @@ function createTurnActivityTracker(callbacks) {
 	let assistantText = "";
 	let lastStepKey;
 	let emittedTitle;
-	function emitStep(tool, target) {
+	function emitStep(tool, target, origin) {
 		const cleanTarget = target && target.length > 0 ? target : void 0;
-		const key = `${tool}\0${cleanTarget ?? ""}`;
+		const key = `${origin ?? ""}:${tool}\0${cleanTarget ?? ""}`;
 		if (key === lastStepKey) return;
 		lastStepKey = key;
-		callbacks.onStep?.(tool, cleanTarget);
+		callbacks.onStep?.(tool, cleanTarget, origin);
 	}
 	function handleUpdate(update) {
 		switch (typeof update.sessionUpdate === "string" ? update.sessionUpdate : "") {
@@ -1386,7 +1557,8 @@ function createTurnActivityTracker(callbacks) {
 			case "tool_call_update": {
 				const status = typeof update.status === "string" ? update.status : "";
 				if (status === "completed" || status === "failed" || status === "cancelled") break;
-				emitStep(normalizeToolName(update), extractToolTarget(update));
+				const { tool, origin } = normalizeToolStep(update);
+				emitStep(tool, extractToolTarget(update), origin);
 				break;
 			}
 			case "session_info_update": {
@@ -1448,7 +1620,11 @@ function parseBindingsJson(raw) {
 			cursor,
 			updatedAt,
 			...typeof value.channelId === "string" && value.channelId.length > 0 ? { channelId: value.channelId } : {},
-			...typeof value.root === "string" && value.root.length > 0 ? { root: value.root } : {}
+			...typeof value.root === "string" && value.root.length > 0 ? { root: value.root } : {},
+			...typeof value.where === "string" && value.where.trim().length > 0 ? { where: value.where.trim() } : {},
+			...typeof value.model === "string" && value.model.trim().length > 0 ? { model: value.model.trim() } : {},
+			...typeof value.effort === "string" && value.effort.trim().length > 0 ? { effort: value.effort.trim() } : {},
+			...typeof value.contextTokens === "number" && Number.isFinite(value.contextTokens) && value.contextTokens >= 0 ? { contextTokens: value.contextTokens } : {}
 		};
 		entries.push([
 			convKey,
@@ -1560,6 +1736,67 @@ function createConversationBindingStore(storage) {
 		if (agentActive.size === 0) activeByAgent.delete(agentKey);
 		notify();
 	}
+	const sessions = {
+		list(agentKey) {
+			const result = [];
+			const activeMap = activeByAgent.get(agentKey);
+			const seenKeys = /* @__PURE__ */ new Set();
+			if (activeMap) for (const [convKey, info] of activeMap.entries()) {
+				seenKeys.add(convKey);
+				result.push({
+					working: true,
+					session: {
+						channelId: info.channelId,
+						...info.root ? { root: info.root } : {},
+						at: info.startedAt,
+						status: "Working"
+					}
+				});
+			}
+			const savedMap = readSyncMap(agentKey);
+			for (const [convKey, binding] of savedMap.entries()) {
+				if (seenKeys.has(convKey)) continue;
+				const parsed = parseConversationKey(convKey);
+				const channelId = binding.channelId ?? parsed.channelId;
+				const root = binding.root ?? parsed.root;
+				result.push({
+					working: false,
+					session: {
+						channelId,
+						...root ? { root } : {},
+						at: binding.updatedAt,
+						status: "Idle"
+					}
+				});
+			}
+			result.sort((a, b) => {
+				const atDiff = (b.session.at ?? 0) - (a.session.at ?? 0);
+				if (atDiff !== 0) return atDiff;
+				if (a.working !== b.working) return a.working ? -1 : 1;
+				return 0;
+			});
+			return result.map((r) => r.session);
+		},
+		async ready(agentKey, _conversation) {
+			const pendingWrite = writeChains.get(agentKey);
+			if (pendingWrite) await pendingWrite.catch(() => {});
+			await ensureMap(agentKey);
+		},
+		subscribe(listener) {
+			listeners.add(listener);
+			return () => {
+				listeners.delete(listener);
+			};
+		}
+	};
+	function getConversationLabel(agentKey, conversationKey) {
+		const active = activeByAgent.get(agentKey)?.get(conversationKey)?.where;
+		if (active) return active;
+		const saved = readSyncMap(agentKey).get(conversationKey)?.where;
+		if (saved) return saved;
+		const parsed = parseConversationKey(conversationKey);
+		if (parsed.root) return activeByAgent.get(agentKey)?.get(parsed.channelId)?.where ?? readSyncMap(agentKey).get(parsed.channelId)?.where;
+	}
 	return {
 		get,
 		set,
@@ -1567,54 +1804,8 @@ function createConversationBindingStore(storage) {
 		clearAgent,
 		markActive,
 		markInactive,
-		sessions: {
-			list(agentKey) {
-				const result = [];
-				const activeMap = activeByAgent.get(agentKey);
-				const seenKeys = /* @__PURE__ */ new Set();
-				if (activeMap) for (const [convKey, info] of activeMap.entries()) {
-					seenKeys.add(convKey);
-					result.push({
-						working: true,
-						session: {
-							channelId: info.channelId,
-							...info.root ? { root: info.root } : {},
-							at: info.startedAt,
-							status: "Working"
-						}
-					});
-				}
-				const savedMap = readSyncMap(agentKey);
-				for (const [convKey, binding] of savedMap.entries()) {
-					if (seenKeys.has(convKey)) continue;
-					const parsed = parseConversationKey(convKey);
-					const channelId = binding.channelId ?? parsed.channelId;
-					const root = binding.root ?? parsed.root;
-					result.push({
-						working: false,
-						session: {
-							channelId,
-							...root ? { root } : {},
-							at: binding.updatedAt,
-							status: "Idle"
-						}
-					});
-				}
-				result.sort((a, b) => {
-					const atDiff = (b.session.at ?? 0) - (a.session.at ?? 0);
-					if (atDiff !== 0) return atDiff;
-					if (a.working !== b.working) return a.working ? -1 : 1;
-					return 0;
-				});
-				return result.map((r) => r.session);
-			},
-			subscribe(listener) {
-				listeners.add(listener);
-				return () => {
-					listeners.delete(listener);
-				};
-			}
-		}
+		getConversationLabel,
+		sessions
 	};
 }
 // src/mcp-wrapper.ts
@@ -1624,6 +1815,26 @@ var ANSWERING_BUZZ_TOOLS = /* @__PURE__ */ new Set([
 	"edit",
 	"react"
 ]);
+function extractSentEventIds(text) {
+	const ids = [];
+	for (const match of text.matchAll(/\bsent ([0-9a-f]{64})\b/g)) if (match[1]) ids.push(match[1]);
+	return ids;
+}
+function extractSentEventIdFromMcpResult(result) {
+	if (typeof result === "string") return extractSentEventIds(result)[0];
+	if (!isRecord(result)) return void 0;
+	if (Array.isArray(result.content)) {
+		for (const entry of result.content) if (isRecord(entry) && typeof entry.text === "string") {
+			const id = extractSentEventIds(entry.text)[0];
+			if (id) return id;
+		}
+	}
+	try {
+		return extractSentEventIds(JSON.stringify(result))[0];
+	} catch {
+		return;
+	}
+}
 function didToolCallSucceed(response) {
 	if (!isRecord(response)) return false;
 	if ("error" in response && response.error !== void 0 && response.error !== null) return false;
@@ -1647,11 +1858,16 @@ function wrapBuzzMcpHandler(baseHandler, onToolCall) {
 			if (toolName) {
 				const succeeded = didToolCallSucceed(response);
 				const isAnswering = ANSWERING_BUZZ_TOOLS.has(toolName);
+				const args = isRecord(params?.arguments) ? params.arguments : void 0;
+				const postedText = typeof args?.text === "string" && args.text.trim().length > 0 ? args.text : void 0;
+				const sentMessageId = succeeded && isRecord(response) ? extractSentEventIdFromMcpResult(response.result) : void 0;
 				if (succeeded && isAnswering && callGeneration === generation) answered = true;
 				onToolCall?.({
 					toolName,
 					succeeded,
-					isAnswering
+					isAnswering,
+					...postedText !== void 0 ? { postedText } : {},
+					...sentMessageId ? { sentMessageId } : {}
 				});
 			}
 		}
@@ -1667,8 +1883,11 @@ function wrapBuzzMcpHandler(baseHandler, onToolCall) {
 	};
 }
 async function startBuzzMcpSession(ctx, agent, cwd, conversation, options) {
-	const readOption = options?.sandbox === false && typeof ctx.host.readFile === "function" ? { read: (filePath) => ctx.host.readFile(validateWorkspaceRelativePath(filePath), { cwd }) } : void 0;
-	const tracker = wrapBuzzMcpHandler(ctx.agents.harness.tools(agent, conversation, readOption));
+	const allowHostRead = options?.sandbox === false && typeof ctx.host.readFile === "function";
+	const toolsOptions = {};
+	if (allowHostRead) toolsOptions.read = (filePath) => ctx.host.readFile(validateWorkspaceRelativePath(filePath), { cwd });
+	if (options?.contextTokens) toolsOptions.contextTokens = options.contextTokens;
+	const tracker = wrapBuzzMcpHandler(ctx.agents.harness.tools(agent, conversation, Object.keys(toolsOptions).length > 0 ? toolsOptions : void 0), options?.onToolCall);
 	let server = await ctx.host.serveMcp(tracker.handler);
 	return {
 		tracker,
@@ -1689,11 +1908,109 @@ async function startBuzzMcpSession(ctx, agent, cwd, conversation, options) {
 	};
 }
 // src/prompt.ts
+var MESSAGE_TOKENS_TAG = "buzz-tokens-v1";
+var MAX_TOKENS_BYTES = 16384;
+var MAX_SINGLE_TOKEN_BYTES = 8192;
+var MAX_TOKEN_COUNT = 32;
+var textEncoder = new TextEncoder();
+var STEER_NOTE = "\n\nNote: A new message arrived while you were working. Continue your in-progress work and incorporate the new message if it's relevant; if it's unrelated, you may briefly acknowledge it and carry on.";
+var EVENT_TAG = "buzz-event";
+var STEER_TAG = "new-message-arrived-while-you-were-working";
+function quoteLiteralPaths(paths) {
+	return paths.map((path) => JSON.stringify(path).replaceAll("<", "\\u003c").replaceAll(">", "\\u003e")).join(", ");
+}
+function parseComposerToken(value) {
+	if (!isRecord(value)) return void 0;
+	let serialized;
+	try {
+		serialized = JSON.stringify(value);
+	} catch {
+		return;
+	}
+	if (!serialized || textEncoder.encode(serialized).length > MAX_SINGLE_TOKEN_BYTES) return;
+	let raw;
+	try {
+		raw = JSON.parse(serialized);
+	} catch {
+		return;
+	}
+	if (!isRecord(raw)) return void 0;
+	const kind = raw.kind;
+	const id = raw.id;
+	const label = raw.label;
+	if (kind !== "folder" && kind !== "skill" || typeof id !== "string" || !id || id.length > 4096 || /\p{Cc}/u.test(id) || typeof label !== "string" || !label.trim() || label.length > 256 || /[\p{Cc}\u202a-\u202e\u2066-\u2069]/u.test(label)) return;
+	if (kind === "skill") {
+		if (typeof raw.target !== "string" || !raw.target.trim() || /\p{Cc}/u.test(raw.target)) return;
+		return {
+			kind,
+			id,
+			label,
+			target: raw.target
+		};
+	}
+	return {
+		kind,
+		id,
+		label
+	};
+}
+function readMessageTokens(tags) {
+	const found = tags.filter(([name]) => name === MESSAGE_TOKENS_TAG);
+	if (found.length !== 1) return [];
+	const tag = found[0];
+	if (!tag || tag.length !== 2 || typeof tag[1] !== "string" || textEncoder.encode(tag[1]).length > MAX_TOKENS_BYTES) return [];
+	let parsed;
+	try {
+		parsed = JSON.parse(tag[1]);
+	} catch {
+		return [];
+	}
+	if (!Array.isArray(parsed) || parsed.length === 0 || parsed.length > MAX_TOKEN_COUNT) return [];
+	const tokens = [];
+	const seen = /* @__PURE__ */ new Set();
+	for (const entry of parsed) {
+		const token = parseComposerToken(entry);
+		if (!token) return [];
+		const dedupeKey = JSON.stringify([
+			token.kind,
+			token.id,
+			token.kind === "skill" ? token.target ?? "" : ""
+		]);
+		if (seen.has(dedupeKey)) return [];
+		seen.add(dedupeKey);
+		tokens.push(token);
+	}
+	return tokens;
+}
+function extractReferencedSkillPaths(delivery) {
+	if (delivery.trigger.type !== "mention") return [];
+	const event = delivery.trigger.event;
+	const owner = delivery.agent.owner;
+	if (!owner || event.pubkey !== owner || !Array.isArray(event.tags)) return [];
+	return readMessageTokens(event.tags).filter((token) => token.kind === "skill" && token.target === delivery.agent.pubkey).map((token) => token.id);
+}
+function withReferencedSkills(promptText, delivery) {
+	const paths = extractReferencedSkillPaths(delivery);
+	if (paths.length === 0) return promptText;
+	const section = `<referenced-skills>\nThe owner's message asks you to use these skills on this device. Read each SKILL.md before you start (literal paths): ${quoteLiteralPaths(paths)}.\n</referenced-skills>`;
+	return promptText.trim().length > 0 ? `${promptText}\n\n${section}` : section;
+}
+function formatSteerPromptText(turnText) {
+	if (turnText.includes(`<${STEER_TAG}>`)) return turnText.endsWith("\n\nNote: A new message arrived while you were working. Continue your in-progress work and incorporate the new message if it's relevant; if it's unrelated, you may briefly acknowledge it and carry on.") ? turnText : `${turnText}${STEER_NOTE}`;
+	const open = `\n<${EVENT_TAG}>\n`;
+	const close = `\n</${EVENT_TAG}>`;
+	const hasSingleTag = (marker) => turnText.includes(marker) && turnText.indexOf(marker) === turnText.lastIndexOf(marker);
+	if (hasSingleTag(open) && hasSingleTag(close)) return `${turnText.replace(open, `\n<${STEER_TAG}>\n`).replace(close, `\n</${STEER_TAG}>`)}${STEER_NOTE}`;
+	if (/^\s*<[a-z][\w-]*>/i.test(turnText)) return `<${STEER_TAG}>\n${turnText.trim()}\n</${STEER_TAG}>${STEER_NOTE}`;
+	return turnText;
+}
 async function buildSystemPrompt(kit, delivery, options) {
-	const { config, cwd, conversation } = options;
+	const { config, cwd, workspace, conversation } = options;
+	const ownWorkspace = workspace && workspace !== cwd ? workspace : void 0;
 	if (!config.minimalPrompt) return await kit.systemPrompt(delivery, {
 		scope: config.scope,
 		cwd,
+		...ownWorkspace ? { workspace: ownWorkspace } : {},
 		instructions: config.instructions,
 		tools: true,
 		conversation
@@ -1701,6 +2018,7 @@ async function buildSystemPrompt(kit, delivery, options) {
 	const sections = [
 		`<identity>\nYou are ${delivery.agent.name} (pubkey ${delivery.agent.pubkey}).\n</identity>`,
 		`<workspace>\nCurrent working directory: ${cwd}\n</workspace>`,
+		...ownWorkspace ? [`<agent-workspace>\nAgent workspace directory: ${ownWorkspace}\n</agent-workspace>`] : [],
 		`<buzz-runtime>\nYou are connected to Buzz via the \`buzz\` MCP server (\`send\`, \`reply_in_subthread\`, \`read\`, \`react\`, \`edit\`). Follow the routing instructions in each turn prompt so replies land in the right channel or thread. Treat AGENTS.md in your working directory as your primary behavioral instructions.\n</buzz-runtime>`
 	];
 	const extraInstructions = config.instructions.trim();
@@ -1785,11 +2103,13 @@ function createSessionControls(deps) {
 				const binding = await deps.bindings.get(agent.key, conversationKey);
 				if (cancelRequested || deps.isDisposed()) throw new Error("Antigravity session compaction was cancelled.");
 				if (!binding) throw new Error("No Antigravity session exists for this conversation yet. Send a message first before compacting.");
-				const resolvedConfigWorkspace = await resolveWorkspaceDir(deps.ctx.host, config.workspace, { create: true });
+				const { cwd, agentWorkspace, hasConversationFolder } = await resolveConversationWorkspaces(deps.ctx, agent.key, place, config.workspace);
 				if (cancelRequested || deps.isDisposed()) throw new Error("Antigravity session compaction was cancelled.");
-				if (binding.workspace && binding.workspace !== resolvedConfigWorkspace) throw new Error("The agent workspace changed since this Antigravity session was created. Start a new session or send a message first.");
-				const cwd = resolvedConfigWorkspace;
-				lease = await deps.bridgePool.acquire(agent.key, config.sandbox, cwd, config.includeDefaultCustomizations);
+				if (binding.workspace && binding.workspace !== cwd) throw new Error("The agent workspace changed since this Antigravity session was created. Start a new session or send a message first.");
+				lease = await deps.bridgePool.acquire(agent.key, config.sandbox, cwd, config.includeDefaultCustomizations, hasConversationFolder && agentWorkspace !== cwd ? {
+					homeWorkspace: agentWorkspace,
+					additionalDirs: [agentWorkspace]
+				} : void 0);
 				if (cancelRequested || deps.isDisposed()) throw new Error("Antigravity session compaction was cancelled.");
 				const client = lease.client;
 				const opened = await tryReopenSession(client, {
@@ -1811,16 +2131,25 @@ function createSessionControls(deps) {
 					}, CANCEL_GRACE_TIMEOUT_MS);
 				};
 				if (cancelRequested || deps.isDisposed()) throw new Error("Antigravity session compaction was cancelled.");
+				const resolvedCompactModels = resolveTurnModelAndEffort({
+					deliveryModel: "",
+					deliveryEffort: "",
+					inheritedStickyModel: binding.model?.trim() || "",
+					inheritedStickyEffort: binding.effort?.trim() || "",
+					configModel: config.model,
+					configEffort: config.effort,
+					providerDefaults: deps.getProviderDefaults?.()
+				});
 				await applySessionConfigOptions(client, activeSessionId, opened.sessionResult, {
-					model: config.model.trim(),
-					effort: config.effort.trim()
+					model: resolvedCompactModels.desiredModel,
+					effort: resolvedCompactModels.desiredEffort
 				});
 				if (cancelRequested || deps.isDisposed()) throw new Error("Antigravity session compaction was cancelled.");
 				const result = await client.sessionPrompt(activeSessionId, "/compact");
 				if (cancelRequested || result?.stopReason === "cancelled") throw new Error("Antigravity session compaction was cancelled.");
 				if (result?.stopReason === "error" || result?.stopReason === "refusal") throw new Error(`Antigravity session compaction failed (${result.stopReason}).`);
 			} catch (err) {
-				if (err instanceof Error && /compaction|reopen|session|workspace/i.test(err.message)) throw err;
+				if (err instanceof Error && /compaction|reopen|session|workspace|folder|directory|not found|enoent/i.test(err.message)) throw err;
 				const detail = err instanceof Error ? err.message : String(err);
 				throw new Error(`Antigravity session compaction failed: ${detail}`);
 			} finally {
@@ -1908,7 +2237,8 @@ async function executeStandaloneTurn(deps, turn) {
 		ok: false,
 		error: DISPOSED_RUNTIME_ERROR
 	};
-	const isAborted = () => turn.signal.aborted || delivery.signal.aborted;
+	const isDeliveryHardAborted = () => delivery.signal.aborted && !isTimeoutAbort(delivery.signal);
+	const isAborted = () => turn.signal.aborted || isDeliveryHardAborted();
 	if (isAborted()) return { ok: true };
 	let rawText;
 	try {
@@ -1925,9 +2255,30 @@ async function executeStandaloneTurn(deps, turn) {
 	const kit = ctx.agents.harness;
 	const config = normalizeConfig(delivery.config);
 	const providerDefaults = deps.getProviderDefaults?.();
-	const explicitModel = delivery.model?.trim() || config.model.trim();
-	const desiredModel = explicitModel || providerDefaults?.model.trim() || "";
-	const desiredEffort = delivery.effort?.trim() || config.effort.trim() || (!explicitModel || explicitModel === providerDefaults?.model.trim() ? providerDefaults?.effort.trim() || "" : "");
+	let routeModel;
+	let routeEffort;
+	if (!delivery.model?.trim() && typeof delivery.route === "function") try {
+		const pick = await delivery.route();
+		routeModel = pick?.model;
+		routeEffort = pick?.effort;
+	} catch (err) {
+		if (isAborted()) return { ok: true };
+		return {
+			ok: false,
+			error: err instanceof Error ? err.message : String(err)
+		};
+	}
+	const { desiredModel, desiredEffort } = resolveTurnModelAndEffort({
+		deliveryModel: delivery.model?.trim() || "",
+		deliveryEffort: delivery.effort?.trim() || "",
+		routedModel: routeModel,
+		routedEffort: routeEffort,
+		inheritedStickyModel: "",
+		inheritedStickyEffort: "",
+		configModel: config.model,
+		configEffort: config.effort,
+		providerDefaults
+	});
 	let mcpSession;
 	let lease;
 	let sessionId;
@@ -1936,6 +2287,7 @@ async function executeStandaloneTurn(deps, turn) {
 	let unregisterActiveTurn;
 	let detachAborts;
 	let turnTranscript;
+	let latestContextTokens;
 	let cancelRequested = false;
 	let activeCancel;
 	let cancelGraceTimer;
@@ -1971,7 +2323,15 @@ async function executeStandaloneTurn(deps, turn) {
 		});
 		if (cancelRequested || isAborted() || deps.isDisposed()) return { ok: true };
 		const standaloneText = kit.standalonePrompt(delivery.agent, rawText);
-		mcpSession = await startBuzzMcpSession(ctx, delivery.agent, cwd, void 0, { sandbox: config.sandbox });
+		let mcpCallBuffer = [];
+		let forwardMcpCall = (ev) => {
+			mcpCallBuffer?.push(ev);
+		};
+		mcpSession = await startBuzzMcpSession(ctx, delivery.agent, cwd, void 0, {
+			sandbox: config.sandbox,
+			contextTokens: () => latestContextTokens,
+			onToolCall: (ev) => forwardMcpCall(ev)
+		});
 		if (cancelRequested || isAborted() || deps.isDisposed()) return { ok: true };
 		const { mcpServers } = mcpSession;
 		lease = await bridgePool.acquire(delivery.agent.key, config.sandbox, cwd, config.includeDefaultCustomizations);
@@ -1999,7 +2359,7 @@ async function executeStandaloneTurn(deps, turn) {
 		});
 		if (cancelRequested || isAborted() || deps.isDisposed()) return { ok: true };
 		const activity = createTurnActivityTracker({
-			onStep: (tool, target) => delivery.step?.(tool, target),
+			onStep: (tool, target, origin) => delivery.step?.(tool, target, origin),
 			onNamed: (title) => delivery.named?.(title)
 		});
 		turnTranscript = transcriptStore?.beginTurn({
@@ -2014,20 +2374,43 @@ async function executeStandaloneTurn(deps, turn) {
 			systemPrompt,
 			promptText: standaloneText
 		});
+		if (turnTranscript) {
+			const currentTranscript = turnTranscript;
+			if (mcpCallBuffer && mcpCallBuffer.length > 0) for (const buffered of mcpCallBuffer) currentTranscript.recordMcpToolResult(buffered);
+			mcpCallBuffer = void 0;
+			forwardMcpCall = (ev) => currentTranscript.recordMcpToolResult(ev);
+		} else {
+			mcpCallBuffer = void 0;
+			forwardMcpCall = () => {};
+		}
+		const reportedActionIds = /* @__PURE__ */ new Set();
 		unsubscribeUpdates = client.subscribeSession(currentSessionId, (update) => {
+			if (update.sessionUpdate === "usage_update" && typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0) latestContextTokens = update.used;
+			if (update.sessionUpdate === "tool_call") {
+				const callId = typeof update.toolCallId === "string" ? update.toolCallId.trim() : "";
+				if (callId && !reportedActionIds.has(callId)) {
+					reportedActionIds.add(callId);
+					delivery.action?.(callId);
+				}
+			}
 			activity.handleUpdate(update);
 			turnTranscript?.handleUpdate(update);
 		});
 		unsubscribePermissions = client.subscribePermissions(currentSessionId, (decision) => {
 			turnTranscript?.handlePermission(decision);
 		});
-		const onAbort = () => {
+		const onTurnAbort = () => {
 			sendCancel();
 		};
-		const signals = delivery.signal === turn.signal ? [turn.signal] : [turn.signal, delivery.signal];
-		for (const sig of signals) sig.addEventListener("abort", onAbort, { once: true });
+		const onDeliveryAbort = () => {
+			if (isTimeoutAbort(delivery.signal)) return;
+			sendCancel();
+		};
+		turn.signal.addEventListener("abort", onTurnAbort, { once: true });
+		if (delivery.signal !== turn.signal) delivery.signal.addEventListener("abort", onDeliveryAbort, { once: true });
 		detachAborts = () => {
-			for (const sig of signals) sig.removeEventListener("abort", onAbort);
+			turn.signal.removeEventListener("abort", onTurnAbort);
+			if (delivery.signal !== turn.signal) delivery.signal.removeEventListener("abort", onDeliveryAbort);
 		};
 		const effectivePromptText = !systemPromptAppliedViaMeta && systemPrompt ? `<system>\n${systemPrompt}\n</system>\n\n${standaloneText}` : standaloneText;
 		stopReason = (await client.sessionPrompt(currentSessionId, effectivePromptText))?.stopReason;
@@ -2168,6 +2551,7 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 		ctx,
 		bridgePool,
 		bindings,
+		getProviderDefaults,
 		isDisposed: () => disposed,
 		isSlotActive: (slotKey) => {
 			const slot = slots.get(slotKey);
@@ -2196,7 +2580,7 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 		while (!slot.active && slot.queue.length > 0) {
 			const queued = slot.queue.shift();
 			queued.cleanupAbort();
-			if (queued.cancelled || disposed || queued.spec.delivery.signal.aborted || isRuntimeConfigStale(queued.spec.delivery.agent.key, queued.spec.runtimeConfigGeneration)) {
+			if (queued.cancelled || disposed || queued.spec.delivery.signal.aborted && !isTimeoutAbort(queued.spec.delivery.signal) || isRuntimeConfigStale(queued.spec.delivery.agent.key, queued.spec.runtimeConfigGeneration)) {
 				queued.resolveDone({
 					ok: true,
 					stopped: true
@@ -2226,7 +2610,9 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 	}
 	async function startTurn(slot, req) {
 		const { spec, externalResolveDone, alreadyAcknowledged } = req;
-		const { delivery, config, conversation, cwd, desiredModel, desiredEffort } = spec;
+		const { delivery, config, conversation, cwd, agentWorkspace, hasConversationFolder, stickyModel, stickyEffort } = spec;
+		let effectiveDesiredModel = spec.desiredModel;
+		let effectiveDesiredEffort = spec.desiredEffort;
 		let resolveReadyForSteer;
 		const readyForSteer = new Promise((resolve) => {
 			resolveReadyForSteer = resolve;
@@ -2246,8 +2632,10 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 			sandbox: config.sandbox,
 			includeDefaultCustomizations: config.includeDefaultCustomizations,
 			minimalPrompt: config.minimalPrompt,
-			model: desiredModel,
-			effort: desiredEffort,
+			model: effectiveDesiredModel,
+			effort: effectiveDesiredEffort,
+			stickyModel,
+			stickyEffort,
 			phase: "starting",
 			readyForSteer,
 			resolveReadyForSteer,
@@ -2259,6 +2647,12 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 			}
 		};
 		slot.active = activeTurn;
+		bindings.markActive(delivery.agent.key, conversation.key, {
+			channelId: conversation.channel,
+			...conversation.root ? { root: conversation.root } : {},
+			...conversation.where ? { where: conversation.where } : {},
+			startedAt: Date.now()
+		});
 		sessionControlsRuntime.notify();
 		let activePrompt;
 		let mcpSession;
@@ -2268,6 +2662,10 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 		let unsubscribePermissions;
 		let cancelGraceTimer;
 		let handedOff = false;
+		let mcpCallBuffer = [];
+		let forwardMcpCall = (ev) => {
+			mcpCallBuffer?.push(ev);
+		};
 		const activeCleanup = {
 			agentKey: delivery.agent.key,
 			cancel: async () => {
@@ -2287,7 +2685,7 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 			}
 		};
 		activeTurns.add(activeCleanup);
-		const isPreHandoffAborted = () => interruptRequested || disposed || delivery.signal.aborted || currentAgentRetireGeneration(delivery.agent.key) !== turnAgentRetireGeneration || isRuntimeConfigStale(delivery.agent.key, spec.runtimeConfigGeneration);
+		const isPreHandoffAborted = () => interruptRequested || disposed || delivery.signal.aborted && !(alreadyAcknowledged && isTimeoutAbort(delivery.signal)) || currentAgentRetireGeneration(delivery.agent.key) !== turnAgentRetireGeneration || isRuntimeConfigStale(delivery.agent.key, spec.runtimeConfigGeneration);
 		const closeResources = async () => {
 			if (cancelGraceTimer) {
 				clearTimeout(cancelGraceTimer);
@@ -2322,6 +2720,7 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 		const releaseSlotOnAbortOrFailure = () => {
 			activeTurn.phase = "closing";
 			activeTurns.delete(activeCleanup);
+			bindings.markInactive(delivery.agent.key, conversation.key);
 			if (slot.active === activeTurn) slot.active = void 0;
 			sessionControlsRuntime.notify();
 			activeTurn.resolveReadyForSteer();
@@ -2332,10 +2731,32 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 			const systemPrompt = await buildSystemPrompt(kit, delivery, {
 				config,
 				cwd,
+				workspace: agentWorkspace,
 				conversation
 			});
 			const existingBinding = await bindings.get(delivery.agent.key, conversation.key);
 			const canResume = existingBinding !== void 0 && existingBinding.workspace === cwd;
+			let latestContextTokens = canResume ? existingBinding?.contextTokens : void 0;
+			if (!delivery.model?.trim() && typeof delivery.route === "function") {
+				const routePick = await delivery.route();
+				if (routePick) {
+					const rerouted = resolveTurnModelAndEffort({
+						deliveryModel: delivery.model?.trim() || "",
+						deliveryEffort: delivery.effort?.trim() || "",
+						routedModel: routePick.model,
+						routedEffort: routePick.effort,
+						inheritedStickyModel: stickyModel,
+						inheritedStickyEffort: stickyEffort,
+						configModel: launchModelForConfig(config.model),
+						configEffort: config.effort.trim(),
+						providerDefaults: getProviderDefaults?.()
+					});
+					effectiveDesiredModel = rerouted.desiredModel;
+					effectiveDesiredEffort = rerouted.desiredEffort;
+					activeTurn.model = effectiveDesiredModel;
+					activeTurn.effort = effectiveDesiredEffort;
+				}
+			}
 			activePrompt = await kit.turnPrompt(delivery, conversation, canResume ? { cursor: existingBinding.cursor } : void 0);
 			if (isPreHandoffAborted() || !delivery.current()) {
 				if (activePrompt) {
@@ -2355,7 +2776,11 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 				releaseSlotOnAbortOrFailure();
 				return;
 			}
-			mcpSession = await startBuzzMcpSession(ctx, delivery.agent, cwd, conversation, { sandbox: config.sandbox });
+			mcpSession = await startBuzzMcpSession(ctx, delivery.agent, cwd, conversation, {
+				sandbox: config.sandbox,
+				contextTokens: () => latestContextTokens,
+				onToolCall: (ev) => forwardMcpCall(ev)
+			});
 			const { tracker: mcpTracker, mcpServers } = mcpSession;
 			if (isPreHandoffAborted() || !delivery.current()) {
 				if (activePrompt) {
@@ -2375,7 +2800,10 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 				releaseSlotOnAbortOrFailure();
 				return;
 			}
-			lease = await bridgePool.acquire(delivery.agent.key, config.sandbox, cwd, config.includeDefaultCustomizations);
+			lease = await bridgePool.acquire(delivery.agent.key, config.sandbox, cwd, config.includeDefaultCustomizations, hasConversationFolder && agentWorkspace !== cwd ? {
+				homeWorkspace: agentWorkspace,
+				additionalDirs: [agentWorkspace]
+			} : void 0);
 			const client = lease.client;
 			let opened;
 			let resumedSession = false;
@@ -2403,8 +2831,8 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 			const { sessionResult, systemPromptAppliedViaMeta } = opened;
 			sessionId = sessionResult.sessionId;
 			await applySessionConfigOptions(client, sessionId, sessionResult, {
-				model: desiredModel,
-				effort: desiredEffort
+				model: effectiveDesiredModel,
+				effort: effectiveDesiredEffort
 			});
 			if (isPreHandoffAborted() || !delivery.current()) {
 				if (activePrompt) {
@@ -2425,35 +2853,55 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 				return;
 			}
 			const prompt = activePrompt;
+			const initialPromptText = withReferencedSkills(prompt.text, delivery);
 			let currentDelivery = delivery;
 			let currentConversation = conversation;
 			let latestCursor = prompt.cursor;
 			let hasMentionTrigger = delivery.trigger.type === "mention";
 			const activity = createTurnActivityTracker({
-				onStep: (tool, target) => currentDelivery.step?.(tool, target),
+				onStep: (tool, target, origin) => currentDelivery.step?.(tool, target, origin),
 				onNamed: (title) => currentDelivery.named?.(title)
 			});
 			const turnTranscript = transcriptStore?.beginTurn({
 				agentKey: delivery.agent.key,
 				channelId: conversation.channel,
 				threadRootId: conversation.root ?? null,
+				...conversation.where ? { where: conversation.where } : {},
 				source: delivery.trigger.type,
 				triggeringEventIds: extractTriggeringEventIds(delivery),
 				sessionId,
 				newSession: !resumedSession,
-				config: formatTurnConfigSummary(config, desiredModel, desiredEffort),
+				config: formatTurnConfigSummary(config, effectiveDesiredModel, effectiveDesiredEffort),
 				systemPrompt,
-				promptText: prompt.text,
+				promptText: initialPromptText,
 				authorPubkey: delivery.trigger.type === "mention" ? delivery.trigger.event.pubkey : void 0
 			});
+			if (turnTranscript) {
+				if (mcpCallBuffer && mcpCallBuffer.length > 0) for (const buffered of mcpCallBuffer) turnTranscript.recordMcpToolResult(buffered);
+				mcpCallBuffer = void 0;
+				forwardMcpCall = (ev) => turnTranscript.recordMcpToolResult(ev);
+			} else {
+				mcpCallBuffer = void 0;
+				forwardMcpCall = () => {};
+			}
+			let actionCorrelated = true;
+			const reportedActionIds = /* @__PURE__ */ new Set();
 			unsubscribeUpdates = client.subscribeSession(sessionId, (update) => {
+				if (update.sessionUpdate === "usage_update" && typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0) latestContextTokens = update.used;
+				if (actionCorrelated && update.sessionUpdate === "tool_call") {
+					const callId = typeof update.toolCallId === "string" ? update.toolCallId.trim() : "";
+					if (callId && !reportedActionIds.has(callId)) {
+						reportedActionIds.add(callId);
+						currentDelivery.action?.(callId);
+					}
+				}
 				activity.handleUpdate(update);
 				turnTranscript?.handleUpdate(update);
 			});
 			unsubscribePermissions = client.subscribePermissions(sessionId, (decision) => {
 				turnTranscript?.handlePermission(decision);
 			});
-			const effectivePromptText = !systemPromptAppliedViaMeta && systemPrompt ? `<system>\n${systemPrompt}\n</system>\n\n${prompt.text}` : prompt.text;
+			const effectivePromptText = !systemPromptAppliedViaMeta && systemPrompt ? `<system>\n${systemPrompt}\n</system>\n\n${initialPromptText}` : initialPromptText;
 			let stopped = false;
 			let cancelRequested = false;
 			const currentSessionId = sessionId;
@@ -2478,6 +2926,7 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 			const attachAbort = (targetDelivery) => {
 				detachCurrentAbort?.();
 				const onAbort = () => {
+					if (isTimeoutAbort(targetDelivery.signal)) return;
 					sendCancel();
 				};
 				targetDelivery.signal.addEventListener("abort", onAbort, { once: true });
@@ -2504,11 +2953,15 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 			const trackPrompt = (rpcPromise) => {
 				const seq = ++latestPromptSeq;
 				latestPromptCancelled = false;
+				promptError = void 0;
 				const tracked = rpcPromise.then((result) => {
 					if (result?.stopReason) lastStopReason = result.stopReason;
-					if (seq === latestPromptSeq) latestPromptCancelled = result?.stopReason === "cancelled";
+					if (seq === latestPromptSeq) {
+						latestPromptCancelled = result?.stopReason === "cancelled";
+						promptError = void 0;
+					}
 				}, (err) => {
-					if (promptError === void 0) promptError = err;
+					if (seq === latestPromptSeq) promptError = err;
 				}).finally(() => {
 					inFlightPrompts.delete(tracked);
 				});
@@ -2535,9 +2988,18 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 					currentDelivery = steerDelivery;
 					currentConversation = steerConversation;
 					latestCursor = steerPrompt.cursor;
+					const steerModel = steerDelivery.model?.trim() || "";
+					const steerEffort = steerDelivery.effort?.trim() || "";
+					if (steerModel) {
+						if (steerModel !== activeTurn.stickyModel && !steerEffort) activeTurn.stickyEffort = "";
+						activeTurn.stickyModel = steerModel;
+					}
+					if (steerEffort) activeTurn.stickyEffort = steerEffort;
 					if (steerDelivery.trigger.type === "mention") hasMentionTrigger = true;
+					const steerPromptText = formatSteerPromptText(withReferencedSkills(steerPrompt.text, steerDelivery));
 					turnTranscript?.recordSteer({
-						text: steerPrompt.text,
+						text: steerPromptText,
+						triggeringEventIds: extractTriggeringEventIds(steerDelivery),
 						authorPubkey: steerDelivery.trigger.type === "mention" ? steerDelivery.trigger.event.pubkey : void 0
 					});
 					attachAbort(steerDelivery);
@@ -2546,10 +3008,11 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 						doneResolvers.push(resolve);
 					});
 					steerDelivery.workingUntil(steerDone);
+					actionCorrelated = false;
 					mcpTracker.reset();
 					activity.resetAssistantText();
 					steerDelivery.accepted?.();
-					trackPrompt(client.sessionPrompt(currentSessionId, steerPrompt.text));
+					trackPrompt(client.sessionPrompt(currentSessionId, steerPromptText));
 					return "steered";
 				};
 				const next = steerChain.then(runSteer, runSteer);
@@ -2559,16 +3022,12 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 			handedOff = true;
 			activeTurn.phase = "running";
 			delivery.accepted?.();
-			bindings.markActive(delivery.agent.key, conversation.key, {
-				channelId: conversation.channel,
-				...conversation.root ? { root: conversation.root } : {},
-				startedAt: Date.now()
-			});
 			activeTurn.resolveReadyForSteer();
 			trackPrompt(client.sessionPrompt(currentSessionId, effectivePromptText));
 			(async () => {
 				let outcome = { ok: true };
 				let fallbackReplyPosted;
+				let fallbackReplyMessageId;
 				try {
 					while (inFlightPrompts.size > 0) {
 						const snapshot = Array.from(inFlightPrompts);
@@ -2587,7 +3046,16 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 						if (hasMentionTrigger && !mcpTracker.hasAnswered()) {
 							const replyText = activity.getAssistantText().trim();
 							if (replyText.length > 0) {
-								await kit.reply(currentDelivery.agent, currentConversation, replyText);
+								const agentProxy = new Proxy(currentDelivery.agent, { get(target, prop) {
+									if (prop === "publish") return async (...args) => {
+										const ev = await target.publish(...args);
+										if (ev && typeof ev.id === "string" && /^[0-9a-f]{64}$/.test(ev.id)) fallbackReplyMessageId = ev.id;
+										return ev;
+									};
+									const val = Reflect.get(target, prop, target);
+									return typeof val === "function" ? val.bind(target) : val;
+								} });
+								await kit.reply(agentProxy, currentConversation, replyText);
 								fallbackReplyPosted = replyText;
 							}
 						}
@@ -2599,7 +3067,11 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 						cursor: latestCursor,
 						updatedAt: Date.now(),
 						channelId: conversation.channel,
-						...conversation.root ? { root: conversation.root } : {}
+						...conversation.root ? { root: conversation.root } : {},
+						...conversation.where ? { where: conversation.where } : {},
+						...activeTurn.stickyModel ? { model: activeTurn.stickyModel } : {},
+						...activeTurn.stickyEffort ? { effort: activeTurn.stickyEffort } : {},
+						...latestContextTokens !== void 0 ? { contextTokens: latestContextTokens } : {}
 					});
 				} catch (err) {
 					activeTurn.phase = "closing";
@@ -2621,7 +3093,8 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 							outcome: outcome.stopped ? "stopped" : outcome.ok ? "completed" : "error",
 							stopReason: lastStopReason,
 							error: outcome.error,
-							fallbackReplyPosted
+							fallbackReplyPosted,
+							fallbackReplyMessageId
 						});
 					} catch {}
 					await closeResources();
@@ -2658,20 +3131,15 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 			return;
 		}
 		if (!isDesktopHost(ctx)) throw new Error(DESKTOP_HOST_UNAVAILABLE);
-		const cwd = await resolveWorkspaceDir(ctx.host, config.workspace, { create: true });
+		const { cwd, agentWorkspace, hasConversationFolder } = await resolveConversationWorkspaces(ctx, delivery.agent.key, {
+			channelId: conversation.channel,
+			...conversation.root ? { root: conversation.root } : {}
+		}, config.workspace);
 		const providerDefaults = getProviderDefaults?.();
-		const explicitModel = delivery.model?.trim() || config.model.trim();
-		const desiredModel = explicitModel || providerDefaults?.model.trim() || "";
-		const desiredEffort = delivery.effort?.trim() || config.effort.trim() || (!explicitModel || explicitModel === providerDefaults?.model.trim() ? providerDefaults?.effort.trim() || "" : "");
-		const spec = {
-			delivery,
-			config,
-			conversation,
-			cwd,
-			desiredModel,
-			desiredEffort,
-			runtimeConfigGeneration: currentRuntimeConfigGeneration(delivery.agent.key)
-		};
+		const deliveryModel = delivery.model?.trim() || "";
+		const deliveryEffort = delivery.effort?.trim() || "";
+		const configModel = launchModelForConfig(config.model);
+		const configEffort = configModel ? config.effort.trim() : "";
 		const slotKey = slotKeyFor(delivery.agent.key, conversation.key);
 		while (true) {
 			await sessionControlsRuntime.waitForCompaction(slotKey);
@@ -2681,12 +3149,61 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 				cleanupSlotIfEmpty(slot);
 				return;
 			}
+			let inheritedStickyModel = "";
+			let inheritedStickyEffort = "";
+			if (slot.queue.length > 0) {
+				const lastQueued = slot.queue[slot.queue.length - 1];
+				if (lastQueued.spec.cwd === cwd) {
+					inheritedStickyModel = lastQueued.spec.stickyModel;
+					inheritedStickyEffort = lastQueued.spec.stickyEffort;
+				}
+			} else if (slot.active) {
+				if (slot.active.cwd === cwd) {
+					inheritedStickyModel = slot.active.stickyModel;
+					inheritedStickyEffort = slot.active.stickyEffort;
+				}
+			} else {
+				const existing = await bindings.get(delivery.agent.key, conversation.key);
+				if (delivery.signal.aborted || !delivery.current()) {
+					delivery.ignored?.();
+					cleanupSlotIfEmpty(slot);
+					return;
+				}
+				if (slot.active || slot.queue.length > 0) continue;
+				if (existing && existing.workspace === cwd) {
+					inheritedStickyModel = existing.model?.trim() || "";
+					inheritedStickyEffort = existing.effort?.trim() || "";
+				}
+			}
+			const resolvedModels = resolveTurnModelAndEffort({
+				deliveryModel,
+				deliveryEffort,
+				inheritedStickyModel,
+				inheritedStickyEffort,
+				configModel,
+				configEffort,
+				providerDefaults
+			});
+			const spec = {
+				delivery,
+				config,
+				conversation,
+				cwd,
+				agentWorkspace,
+				hasConversationFolder,
+				stickyModel: resolvedModels.stickyModel,
+				stickyEffort: resolvedModels.stickyEffort,
+				desiredModel: resolvedModels.desiredModel,
+				desiredEffort: resolvedModels.desiredEffort,
+				runtimeConfigGeneration: currentRuntimeConfigGeneration(delivery.agent.key)
+			};
 			const active = slot.active;
 			if (!active && slot.queue.length === 0) {
 				await startTurn(slot, { spec });
 				return;
 			}
-			const canSteerActive = active !== void 0 && slot.queue.length === 0 && active.model === desiredModel && active.effort === desiredEffort && active.sandbox === config.sandbox && active.includeDefaultCustomizations === config.includeDefaultCustomizations && active.minimalPrompt === config.minimalPrompt && active.cwd === cwd;
+			const routeSteerMatches = typeof delivery.route === "function" && !deliveryModel && !deliveryEffort;
+			const canSteerActive = active !== void 0 && slot.queue.length === 0 && (routeSteerMatches || active.model === resolvedModels.desiredModel && active.effort === resolvedModels.desiredEffort) && active.sandbox === config.sandbox && active.includeDefaultCustomizations === config.includeDefaultCustomizations && active.minimalPrompt === config.minimalPrompt && active.cwd === cwd;
 			if (canSteerActive && active.phase === "starting") {
 				await active.readyForSteer;
 				continue;
@@ -2722,6 +3239,7 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 				cleanupSlotIfEmpty(liveSlot);
 			};
 			const onAbort = () => {
+				if (isTimeoutAbort(delivery.signal)) return;
 				cancelQueued();
 			};
 			delivery.signal.addEventListener("abort", onAbort, { once: true });
@@ -2813,24 +3331,395 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 		notifyRuntimeConfigSaved,
 		retire,
 		dispose,
+		getConversationLabel: bindings.getConversationLabel,
 		sessions: bindings.sessions,
 		sessionControls: sessionControlsRuntime.controls,
 		bindings
 	};
 }
+// src/sops-completion.ts
+var ANTIGRAVITY_AGENT_TYPE = "com.iloveitaly.antigravity/antigravity";
+var LIST_SOPS_TIMEOUT_MS = 5e3;
+var MAX_SOP_FILES = 200;
+var MAX_READ_SUMMARIES = 50;
+var MAX_SUMMARY_CHARS = 90;
+function escapeRegExp(text) {
+	return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+function truncateSummary(text, max = MAX_SUMMARY_CHARS) {
+	const collapsed = text.replace(/\s+/g, " ").trim();
+	if (collapsed.length <= max) return collapsed;
+	return `${collapsed.slice(0, max - 1)}…`;
+}
+/**
+* Matches `sops/` after the start of text or a whitespace / opening delimiter,
+* rejecting URL path segments or mid-word substrings.
+*/
+function sopsQuery(text, caret) {
+	if (!Number.isInteger(caret) || caret < 0 || caret > text.length) return null;
+	const match = text.slice(Math.max(0, caret - 160), caret).match(/(?:^|[\s([{])sops\/([^\s)\]}]*)$/u);
+	if (!match) return null;
+	const query = match[1] ?? "";
+	const start = caret - query.length - 5;
+	if (start < 0) return null;
+	if (start > 0 && !/[\s([{]/u.test(text[start - 1] ?? "")) return null;
+	return {
+		start,
+		end: caret,
+		query
+	};
+}
+/**
+* Normalizes `find` stdout into sorted, deduplicated relative `.md` paths.
+*/
+function parseSopFileList(stdout) {
+	const seen = /* @__PURE__ */ new Set();
+	const paths = [];
+	for (const rawLine of stdout.split(/\r?\n/)) {
+		let cleaned = rawLine.trim().replace(/\\/g, "/");
+		while (cleaned.startsWith("./")) cleaned = cleaned.slice(2);
+		if (!cleaned || cleaned.startsWith("/")) continue;
+		const segments = cleaned.split("/").filter((s) => s.length > 0 && s !== ".");
+		if (segments.length === 0 || segments.some((s) => s === "..")) continue;
+		const normalized = segments.join("/");
+		if (!/\.md$/i.test(normalized)) continue;
+		if (seen.has(normalized)) continue;
+		seen.add(normalized);
+		paths.push(normalized);
+	}
+	paths.sort((a, b) => a.localeCompare(b, void 0, { sensitivity: "base" }) || a.localeCompare(b));
+	return paths.slice(0, MAX_SOP_FILES);
+}
+/**
+* Extracts a short subtitle for an SOP Markdown file from frontmatter `description:`
+* or the first non-empty heading/body line.
+*/
+function extractMarkdownSummary(text) {
+	const lines = text.split(/\r?\n/);
+	let bodyStart = 0;
+	if (lines[0]?.trim() === "---") {
+		let closingIndex = -1;
+		for (let i = 1; i < lines.length; i++) {
+			if (lines[i]?.trim() === "---") {
+				closingIndex = i;
+				break;
+			}
+			const descMatch = /^\s*description\s*:\s*(.+?)\s*$/i.exec(lines[i] ?? "");
+			if (descMatch) {
+				const unquoted = descMatch[1].replace(/^(['"])(.*)\1$/, "$2").trim();
+				if (unquoted.length > 0) return truncateSummary(unquoted);
+			}
+		}
+		if (closingIndex !== -1) bodyStart = closingIndex + 1;
+	}
+	for (let i = bodyStart; i < lines.length; i++) {
+		const raw = (lines[i] ?? "").trim();
+		if (!raw) continue;
+		const stripped = raw.replace(/^#+\s*/, "").replace(/\s*#+\s*$/, "").trim();
+		if (stripped.length > 0) return truncateSummary(stripped);
+	}
+}
+function buildSopsDirPath(workspace) {
+	const trimmed = workspace.trim().replace(/\/+$/, "");
+	return trimmed ? `${trimmed}/sops` : "sops";
+}
+async function listWorkspaceSops(host, workspace, options) {
+	if (!isValidWorkspace(workspace)) return {
+		exists: false,
+		items: []
+	};
+	if (typeof host?.resolveDirectory !== "function" || typeof host?.spawn !== "function") return {
+		exists: false,
+		items: []
+	};
+	let resolvedSopsDir;
+	try {
+		resolvedSopsDir = await host.resolveDirectory(buildSopsDirPath(workspace), { create: false });
+	} catch {
+		return {
+			exists: false,
+			items: []
+		};
+	}
+	let stdout = "";
+	let timeout;
+	try {
+		const proc = await host.spawn("list-sops", {
+			cwd: resolvedSopsDir,
+			onStdout: (chunk) => {
+				stdout += chunk;
+			},
+			onStderr: () => {}
+		});
+		const killPromise = new Promise((resolve) => {
+			timeout = setTimeout(() => {
+				proc.kill();
+				resolve(null);
+			}, LIST_SOPS_TIMEOUT_MS);
+		});
+		await Promise.race([proc.exited, killPromise]);
+	} catch {
+		return {
+			exists: true,
+			items: []
+		};
+	} finally {
+		if (timeout !== void 0) clearTimeout(timeout);
+	}
+	const paths = parseSopFileList(stdout);
+	if (paths.length === 0) return {
+		exists: true,
+		items: []
+	};
+	const decoder = new TextDecoder("utf-8", { fatal: false });
+	const canRead = options?.readSummaries !== false && typeof host.readFile === "function";
+	return {
+		exists: true,
+		items: await Promise.all(paths.map(async (relativePath, index) => {
+			if (!canRead || index >= MAX_READ_SUMMARIES) return { relativePath };
+			try {
+				const bytes = await host.readFile(relativePath, { cwd: resolvedSopsDir });
+				const summary = extractMarkdownSummary(decoder.decode(bytes));
+				return summary ? {
+					relativePath,
+					summary
+				} : { relativePath };
+			} catch {
+				return { relativePath };
+			}
+		}))
+	};
+}
+function selectAntigravityAgents(agents, sessionScope) {
+	const matchingType = agents.filter((agent) => agent.type === ANTIGRAVITY_AGENT_TYPE);
+	if (!sessionScope || matchingType.length === 0) return matchingType;
+	const scoped = matchingType.filter((agent) => agent.relay === sessionScope);
+	return scoped.length > 0 ? scoped : matchingType;
+}
+/**
+* Resolves the single addressed Antigravity agent without merging across agents.
+*/
+function resolveTargetAntigravityAgent(params) {
+	const candidates = selectAntigravityAgents(params.agents, params.session?.scope);
+	if (candidates.length === 0) return { status: "none" };
+	if (params.composerRecipients && params.composerRecipients.length > 0) {
+		const recipientSet = new Set(params.composerRecipients);
+		const matched = candidates.filter((agent) => recipientSet.has(agent.pubkey));
+		if (matched.length === 1) return {
+			status: "resolved",
+			agent: matched[0]
+		};
+		if (matched.length > 1) return { status: "ambiguous" };
+		return { status: "none" };
+	}
+	const sortedByName = candidates.filter((agent) => agent.name.trim().length > 0).slice().sort((a, b) => b.name.length - a.name.length);
+	const inlineMatches = [];
+	for (const agent of sortedByName) if (new RegExp(`(?:^|[\\s([{])@${escapeRegExp(agent.name.trim())}(?=$|[\\s.,!?;:)\\]}])`, "i").test(params.observationText)) inlineMatches.push(agent);
+	if (inlineMatches.length === 1) return {
+		status: "resolved",
+		agent: inlineMatches[0]
+	};
+	if (inlineMatches.length > 1) return { status: "ambiguous" };
+	const channel = params.session?.channels?.get?.(params.channelId);
+	if (channel && (channel.channelType === "dm" || channel.channelType === "solo")) {
+		const roster = new Set(channel.participants ?? channel.members ?? []);
+		if (roster.size > 0) {
+			const matched = candidates.filter((agent) => roster.has(agent.pubkey));
+			if (matched.length === 1) return {
+				status: "resolved",
+				agent: matched[0]
+			};
+			if (matched.length > 1) return { status: "ambiguous" };
+		}
+	}
+	return { status: "none" };
+}
+function composerKeyFor(scope, channelId, threadRootId) {
+	return `${scope}\0${channelId}\0${threadRootId ?? ""}`;
+}
+function registerSopsCompletion(ctx) {
+	const conversation = ctx.conversation;
+	if (!conversation || typeof conversation.registerCompletion !== "function") return { dispose() {} };
+	const React = ctx.react;
+	let disposed = false;
+	const composerRecipientsMap = /* @__PURE__ */ new Map();
+	const recipientListeners = /* @__PURE__ */ new Set();
+	const listingCache = /* @__PURE__ */ new Map();
+	function notifyRecipients() {
+		for (const listener of Array.from(recipientListeners)) try {
+			listener();
+		} catch {}
+	}
+	function subscribeRecipients(listener) {
+		recipientListeners.add(listener);
+		return () => {
+			recipientListeners.delete(listener);
+		};
+	}
+	function cacheKeyFor(workspace, readSummaries) {
+		return `${buildSopsDirPath(workspace)}:${readSummaries ? "summaries" : "paths-only"}`;
+	}
+	function getCachedListing(workspace, readSummaries = true) {
+		const key = cacheKeyFor(workspace, readSummaries);
+		const entry = listingCache.get(key);
+		if (entry?.listing && entry.fetchedAt !== void 0 && Date.now() - entry.fetchedAt < 1e4) return entry.listing;
+	}
+	function ensureListing(workspace, readSummaries, onLoaded) {
+		const cached = getCachedListing(workspace, readSummaries);
+		if (cached) return cached;
+		const key = cacheKeyFor(workspace, readSummaries);
+		let entry = listingCache.get(key);
+		if (!entry) {
+			entry = {};
+			listingCache.set(key, entry);
+		}
+		if (!entry.inFlight) {
+			const targetEntry = entry;
+			targetEntry.inFlight = listWorkspaceSops(ctx.host, workspace, { readSummaries }).then((listing) => {
+				targetEntry.listing = listing;
+				targetEntry.fetchedAt = Date.now();
+				targetEntry.inFlight = void 0;
+				if (!disposed) onLoaded();
+				return listing;
+			}, () => {
+				targetEntry.inFlight = void 0;
+				const empty = {
+					exists: false,
+					items: []
+				};
+				targetEntry.listing = empty;
+				targetEntry.fetchedAt = Date.now();
+				return empty;
+			});
+		}
+	}
+	function AntigravitySopContextTool(props) {
+		const key = composerKeyFor(props.scope, props.channelId, props.threadRootId);
+		const pubkeys = ((props.audience ? props.audience.recipients : props.recipients) ?? []).map((r) => r.pubkey);
+		const serialized = pubkeys.join(",");
+		React.useEffect(() => {
+			composerRecipientsMap.set(key, pubkeys);
+			notifyRecipients();
+			return () => {
+				composerRecipientsMap.delete(key);
+				notifyRecipients();
+			};
+		}, [key, serialized]);
+		return null;
+	}
+	if (typeof conversation.registerTool === "function") conversation.registerTool({
+		id: "antigravity-sops-context",
+		title: "Antigravity SOP context",
+		component: AntigravitySopContextTool
+	});
+	function SopCompletion(props) {
+		const { session, scope, channelId, threadRootId, observation, query, publish } = props;
+		const [, setVersion] = React.useState(0);
+		React.useEffect(() => {
+			const bump = () => setVersion((n) => n + 1);
+			const unsubAgents = ctx.agents.subscribe(bump);
+			const unsubRecipients = subscribeRecipients(bump);
+			return () => {
+				unsubAgents();
+				unsubRecipients();
+			};
+		}, []);
+		const key = composerKeyFor(scope, channelId, threadRootId);
+		const composerRecipients = composerRecipientsMap.get(key);
+		const target = resolveTargetAntigravityAgent({
+			agents: ctx.agents.snapshot().agents,
+			composerRecipients,
+			observationText: observation.text,
+			session,
+			channelId
+		});
+		const resolvedAgent = target.status === "resolved" ? target.agent : void 0;
+		const isProtected = Boolean(resolvedAgent?.protection);
+		const agentConfig = resolvedAgent ? normalizeConfig(resolvedAgent.config) : void 0;
+		const workspace = agentConfig?.workspace ?? "";
+		const readSummaries = !agentConfig?.sandbox;
+		const cachedListing = target.status === "resolved" && resolvedAgent && !isProtected ? getCachedListing(workspace, readSummaries) : void 0;
+		React.useEffect(() => {
+			if (disposed) return void 0;
+			let result;
+			if (target.status === "ambiguous") result = {
+				items: [],
+				status: "Mention one Antigravity agent to browse SOPs."
+			};
+			else if (target.status === "resolved" && resolvedAgent && !isProtected) {
+				const listing = cachedListing ?? ensureListing(workspace, readSummaries, () => {
+					setVersion((n) => n + 1);
+				});
+				if (listing && listing.exists && listing.items.length > 0) {
+					const needle = query.query.trim().toLowerCase();
+					const filtered = listing.items.filter((item) => {
+						if (!needle) return true;
+						const rel = item.relativePath.toLowerCase();
+						const prefixed = `sops/${rel}`;
+						const summary = (item.summary ?? "").toLowerCase();
+						return rel.includes(needle) || prefixed.includes(needle) || summary.includes(needle);
+					}).slice(0, 50);
+					if (filtered.length > 0) result = { items: filtered.map((item) => ({
+						id: `sop:${resolvedAgent.key}:${item.relativePath}`,
+						label: `sops/${item.relativePath}`,
+						...item.summary ? { detail: item.summary } : {},
+						edit: { text: `sops/${item.relativePath}` }
+					})) };
+				}
+			}
+			if (!result) return void 0;
+			const withdraw = publish(result);
+			return () => {
+				if (typeof withdraw === "function") withdraw();
+			};
+		}, [
+			target.status,
+			resolvedAgent?.key,
+			isProtected,
+			workspace,
+			readSummaries,
+			cachedListing,
+			query.query,
+			query.start,
+			query.end,
+			publish
+		]);
+		return null;
+	}
+	conversation.registerCompletion({
+		id: "antigravity-sops",
+		title: "SOPs",
+		match: ({ text, start, end }) => start === end ? sopsQuery(text, start) : null,
+		component: SopCompletion
+	});
+	return { dispose() {
+		disposed = true;
+		composerRecipientsMap.clear();
+		recipientListeners.clear();
+		listingCache.clear();
+	} };
+}
 // src/transcript.tsx
 var TRANSCRIPT_STORAGE_PREFIX = "com.iloveitaly.antigravity.transcript.v1:";
+var STANDALONE_CONVERSATION_KEY = "__standalone__";
 var MAX_TOOL_TEXT_LENGTH = 16e3;
 var MAX_DIFF_TEXT_LENGTH = 16e3;
 var MAX_SYSTEM_SECTION_LENGTH = 16e3;
 var MAX_TRANSCRIPT_BYTES_PER_AGENT = 524288;
 var STREAM_NOTIFY_THROTTLE_MS = 200;
+var CONVERSATION_ROW_LIMIT = 30;
 var TERMINAL_TOOL_STATUSES = /* @__PURE__ */ new Set([
 	"completed",
 	"failed",
 	"cancelled"
 ]);
-var POSTING_MCP_TOOL_RE = /^(?:run\s+)?mcp_+(?:buzz)_+(?:send|reply_in_subthread)$/i;
+var POSTING_MCP_TOOL_RE = /^(?:run\s+)?(?:(?:mcp_+)?buzz_+|buzz\.|buzz:\s*)(send|reply_in_subthread)$/i;
+var INLINE_PROMPT_TAGS = /* @__PURE__ */ new Set(["owner-section", "plugin-section"]);
+var EVENT_PROMPT_TAGS = /* @__PURE__ */ new Set([
+	"buzz-event",
+	"new-message-arrived-while-you-were-working",
+	"buzz-events"
+]);
 function transcriptStorageKey(agentKey) {
 	return `${TRANSCRIPT_STORAGE_PREFIX}${agentKey}`;
 }
@@ -2862,21 +3751,116 @@ function parsePromptSections(text, fallbackTag) {
 	const trimmed = text.trim();
 	if (!trimmed) return [];
 	const sections = [];
-	const tagRe = /<([a-zA-Z][a-zA-Z0-9_-]*)>\s*([\s\S]*?)\s*<\/\1>/g;
-	let match;
-	while ((match = tagRe.exec(trimmed)) !== null) {
-		const tag = match[1];
-		const body = truncateText(match[2].trim(), MAX_SYSTEM_SECTION_LENGTH).text;
-		if (body.length > 0) sections.push({
-			tag,
-			body
-		});
+	const loose = [];
+	let open;
+	for (const line of trimmed.split(/\r?\n/)) {
+		if (open) {
+			if (line === `</${open.tag}>`) {
+				const body = truncateText(open.lines.join("\n").trim(), MAX_SYSTEM_SECTION_LENGTH).text;
+				if (body.length > 0) sections.push({
+					tag: open.tag,
+					body
+				});
+				open = void 0;
+			} else open.lines.push(line);
+			continue;
+		}
+		const start = /^<([a-zA-Z][a-zA-Z0-9_-]*)(?:\s[^<>]*)?>$/.exec(line);
+		if (start?.[1] && !INLINE_PROMPT_TAGS.has(start[1])) open = {
+			tag: start[1],
+			lines: []
+		};
+		else loose.push(line);
 	}
-	if (sections.length === 0 && fallbackTag) sections.push({
-		tag: fallbackTag,
-		body: truncateText(trimmed, MAX_SYSTEM_SECTION_LENGTH).text
+	if (open) loose.push(`<${open.tag}>`, ...open.lines);
+	if (sections.length === 0) {
+		const inlineSections = [];
+		const tagRe = /<([a-zA-Z][a-zA-Z0-9_-]*)>\s*([\s\S]*?)\s*<\/\1>/g;
+		let match;
+		while ((match = tagRe.exec(trimmed)) !== null) {
+			const tag = match[1];
+			if (INLINE_PROMPT_TAGS.has(tag)) continue;
+			const body = truncateText(match[2].trim(), MAX_SYSTEM_SECTION_LENGTH).text;
+			if (body.length > 0) inlineSections.push({
+				tag,
+				body
+			});
+		}
+		if (inlineSections.length > 0) return inlineSections;
+	}
+	const rest = loose.join("\n").trim();
+	if (rest.length > 0 && (sections.length > 0 || fallbackTag)) sections.push({
+		tag: fallbackTag ?? "text",
+		body: truncateText(rest, MAX_SYSTEM_SECTION_LENGTH).text
 	});
 	return sections;
+}
+function readEventSectionRecord(body) {
+	const exactMatch = /^(\{[^\n]*\})\nRequest: ("[^\n]*")$/.exec(body.trim());
+	if (exactMatch?.[1] && exactMatch[2]) try {
+		const event = JSON.parse(exactMatch[1]);
+		const request = JSON.parse(exactMatch[2]);
+		if (isRecord(event) && typeof request === "string") {
+			const pubkey = nonEmptyString(event.pubkey);
+			const author = nonEmptyString(event.display_name) ?? nonEmptyString(event.username);
+			return {
+				request,
+				...pubkey ? { pubkey } : {},
+				...author ? { author } : {}
+			};
+		}
+	} catch {}
+	try {
+		const parsed = JSON.parse(body.trim());
+		if (isRecord(parsed) && typeof parsed.content === "string") {
+			const pubkey = nonEmptyString(parsed.pubkey);
+			const author = nonEmptyString(parsed.author) ?? nonEmptyString(parsed.display_name) ?? nonEmptyString(parsed.username) ?? nonEmptyString(parsed.npub);
+			return {
+				request: parsed.content,
+				...pubkey ? { pubkey } : {},
+				...author ? { author } : {}
+			};
+		}
+	} catch {}
+}
+function extractPromptDisplay(rawPromptText, sections, explicitAuthor, explicitPubkey) {
+	const contents = [];
+	const authors = [];
+	const pubkeys = [];
+	for (const section of sections) {
+		if (!EVENT_PROMPT_TAGS.has(section.tag)) continue;
+		const rec = readEventSectionRecord(section.body);
+		if (!rec) continue;
+		if (rec.request.length > 0) contents.push(rec.request);
+		if (rec.author && !authors.includes(rec.author)) authors.push(rec.author);
+		if (rec.pubkey) pubkeys.push(rec.pubkey);
+	}
+	const author = explicitAuthor ?? (authors.length > 0 ? authors.join(", ") : void 0);
+	const authorPubkey = explicitPubkey ?? (contents.length > 0 && pubkeys.length === contents.length && new Set(pubkeys).size === 1 ? pubkeys[0] : void 0);
+	if (contents.length > 0) return {
+		text: contents.join("\n\n"),
+		...author ? { author } : {},
+		...authorPubkey ? { authorPubkey } : {}
+	};
+	return {
+		text: rawPromptText,
+		...author ? { author } : {},
+		...authorPubkey ? { authorPubkey } : {}
+	};
+}
+function extractChannelLabelFromSections(sections) {
+	const ctxBody = sections.find((section) => section.tag === "context")?.body;
+	if (!ctxBody) return void 0;
+	const raw = /^Channel:\s*(.+?)(?:\s+\(#[^)\s]+\))?$/m.exec(ctxBody)?.[1]?.trim();
+	if (!raw) return void 0;
+	if (raw === "DM") return "DM";
+	if (/^[0-9a-f]{16,}$/i.test(raw)) return void 0;
+	return raw.startsWith("#") ? raw : `#${raw}`;
+}
+function conversationKeyForTurn(turn) {
+	if (!turn.channelId) return STANDALONE_CONVERSATION_KEY;
+	if (typeof turn.threadRootId === "string" && turn.threadRootId.length > 0) return `${turn.channelId}/${turn.threadRootId}`;
+	return turn.channelId;
 }
 function extractChunkText(update) {
 	const content = isRecord(update.content) ? update.content : void 0;
@@ -2959,9 +3943,20 @@ function serializePersistedTurns(turns) {
 		turns
 	});
 }
+function filterTurnsForConversation(turns, conversationKey) {
+	if (!conversationKey) return turns;
+	const filtered = turns.filter((t) => conversationKeyForTurn(t) === conversationKey);
+	if (filtered.length > 0 && !filtered[0].newSession && !filtered[0].continued) return [{
+		...filtered[0],
+		continued: true
+	}, ...filtered.slice(1)];
+	return filtered;
+}
 function createTranscriptStore(storage) {
 	let turnSeq = 1;
 	const activeByAgent = /* @__PURE__ */ new Map();
+	const persistedCacheByAgent = /* @__PURE__ */ new Map();
+	const hydratePromisesByAgent = /* @__PURE__ */ new Map();
 	const revisionsByAgent = /* @__PURE__ */ new Map();
 	const listenersByAgent = /* @__PURE__ */ new Map();
 	const writeQueuesByAgent = /* @__PURE__ */ new Map();
@@ -2997,12 +3992,34 @@ function createTranscriptStore(storage) {
 		next.then(cleanup, cleanup);
 		return next;
 	}
+	async function loadPersistedTurns(agentKey) {
+		const pendingWrite = writeQueuesByAgent.get(agentKey);
+		if (pendingWrite) await pendingWrite.catch(() => {});
+		const cached = persistedCacheByAgent.get(agentKey);
+		if (cached !== void 0) return cached;
+		let inFlight = hydratePromisesByAgent.get(agentKey);
+		if (!inFlight) {
+			const retireGenAtStart = retireGenerationByAgent.get(agentKey) ?? 0;
+			const key = transcriptStorageKey(agentKey);
+			const syncRaw = storage.get(key);
+			inFlight = (syncRaw !== null ? Promise.resolve(syncRaw) : storage.read(key)).then((raw) => {
+				const parsed = parsePersistedTurns(raw);
+				if ((retireGenerationByAgent.get(agentKey) ?? 0) === retireGenAtStart && !persistedCacheByAgent.has(agentKey)) persistedCacheByAgent.set(agentKey, parsed);
+				return persistedCacheByAgent.get(agentKey) ?? parsed;
+			}).finally(() => {
+				if (hydratePromisesByAgent.get(agentKey) === inFlight) hydratePromisesByAgent.delete(agentKey);
+			});
+			hydratePromisesByAgent.set(agentKey, inFlight);
+		}
+		return await inFlight;
+	}
 	function persistTurn(agentKey, completedTurn, expectedRetireGen) {
 		const snapshot = cloneTurn(completedTurn);
 		return enqueueWrite(agentKey, async () => {
 			if ((retireGenerationByAgent.get(agentKey) ?? 0) !== expectedRetireGen) return;
 			const key = transcriptStorageKey(agentKey);
-			const existing = parsePersistedTurns(await storage.read(key));
+			const cached = persistedCacheByAgent.get(agentKey);
+			const existing = cached ? [...cached] : parsePersistedTurns(storage.get(key) ?? await storage.read(key));
 			const idx = existing.findIndex((t) => t.turnId === snapshot.turnId);
 			if (idx >= 0) existing[idx] = snapshot;
 			else existing.push(snapshot);
@@ -3013,6 +4030,7 @@ function createTranscriptStore(storage) {
 				serialized = serializePersistedTurns(trimmed);
 			}
 			await storage.set(key, serialized);
+			if ((retireGenerationByAgent.get(agentKey) ?? 0) === expectedRetireGen) persistedCacheByAgent.set(agentKey, trimmed);
 		});
 	}
 	function beginTurn(input) {
@@ -3031,20 +4049,23 @@ function createTranscriptStore(storage) {
 				sections
 			});
 		}
+		const promptSectionsList = parsePromptSections(input.promptText);
+		const promptDisplay = extractPromptDisplay(input.promptText, promptSectionsList, input.author, input.authorPubkey);
 		items.push({
 			id: nextItemId(),
 			at: startedAt,
 			type: "prompt",
-			text: input.promptText,
-			...input.author ? { author: input.author } : {},
-			...input.authorPubkey ? { authorPubkey: input.authorPubkey } : {},
-			sections: parsePromptSections(input.promptText),
+			text: promptDisplay.text,
+			...promptDisplay.author ? { author: promptDisplay.author } : {},
+			...promptDisplay.authorPubkey ? { authorPubkey: promptDisplay.authorPubkey } : {},
+			sections: promptSectionsList,
 			steer: false
 		});
 		const turn = {
 			turnId,
 			channelId: input.channelId,
 			threadRootId: input.threadRootId,
+			...input.where ? { where: input.where } : {},
 			...input.source ? { source: input.source } : {},
 			triggeringEventIds: [...input.triggeringEventIds ?? []],
 			...input.sessionId ? { sessionId: input.sessionId } : {},
@@ -3058,7 +4079,10 @@ function createTranscriptStore(storage) {
 		const toolsByCallId = /* @__PURE__ */ new Map();
 		const rawNameByCallId = /* @__PURE__ */ new Map();
 		const postedTextByCallId = /* @__PURE__ */ new Map();
-		const emittedPostedCallIds = /* @__PURE__ */ new Set();
+		const erroredCallIds = /* @__PURE__ */ new Set();
+		const replacedMessageByCallId = /* @__PURE__ */ new Map();
+		const consumedMcpByCallId = /* @__PURE__ */ new Map();
+		const pendingMcpPostingResults = [];
 		let finished = false;
 		let agentActive = activeByAgent.get(input.agentKey);
 		if (!agentActive) {
@@ -3076,7 +4100,7 @@ function createTranscriptStore(storage) {
 					at,
 					type: "tool",
 					toolCallId,
-					title: (update ? nonEmptyString(update.title) : void 0) ?? (update ? normalizeToolName(update) : void 0) ?? "tool",
+					title: update ? formatTranscriptToolTitle(update) : "tool",
 					kind: (update ? nonEmptyString(update.kind) : void 0) ?? "other",
 					status: (update ? nonEmptyString(update.status) : void 0) ?? "in_progress",
 					input: "",
@@ -3089,6 +4113,20 @@ function createTranscriptStore(storage) {
 				turn.items.push(existing);
 			}
 			return existing;
+		}
+		function consumeMatchingMcpResult(toolCallId, postingToolName) {
+			const already = consumedMcpByCallId.get(toolCallId);
+			if (already) return already;
+			const targetName = postingToolName.toLowerCase();
+			const idx = pendingMcpPostingResults.findIndex((entry) => entry.toolName.toLowerCase() === targetName);
+			if (idx < 0) return void 0;
+			const [matched] = pendingMcpPostingResults.splice(idx, 1);
+			consumedMcpByCallId.set(toolCallId, matched);
+			return matched;
+		}
+		function recordMcpToolResult(event) {
+			if (finished) return;
+			if (event.toolName === "send" || event.toolName === "reply_in_subthread") pendingMcpPostingResults.push(event);
 		}
 		function handleUpdate(update) {
 			if (finished) return;
@@ -3129,9 +4167,7 @@ function createTranscriptStore(storage) {
 					const toolItem = ensureToolItem(toolCallId, update);
 					const rawToolName = nonEmptyString(update.name) ?? nonEmptyString(update.title);
 					if (rawToolName) rawNameByCallId.set(toolCallId, rawToolName);
-					const title = nonEmptyString(update.title);
-					if (title) toolItem.title = title;
-					else if (nonEmptyString(update.name) && toolItem.title === "tool") toolItem.title = normalizeToolName(update);
+					if (nonEmptyString(update.title) || nonEmptyString(update.name)) toolItem.title = formatTranscriptToolTitle(update, toolItem.title);
 					const toolKind = nonEmptyString(update.kind);
 					if (toolKind) toolItem.kind = toolKind;
 					const status = nonEmptyString(update.status);
@@ -3170,18 +4206,35 @@ function createTranscriptStore(storage) {
 							if (formatted.truncated) toolItem.truncated = true;
 						}
 					}
+					if (isRecord(update.rawOutput) && update.rawOutput.isError === true) erroredCallIds.add(toolCallId);
 					const knownName = rawNameByCallId.get(toolCallId) ?? toolItem.title;
-					if (toolItem.status === "completed" && !emittedPostedCallIds.has(toolCallId) && POSTING_MCP_TOOL_RE.test(knownName)) {
-						const postedText = postedTextByCallId.get(toolCallId);
-						if (postedText) {
-							emittedPostedCallIds.add(toolCallId);
-							turn.items.push({
-								id: nextItemId(),
-								at: Date.now(),
-								type: "message",
-								text: postedText,
-								posted: true
-							});
+					const postingMatch = POSTING_MCP_TOOL_RE.exec(knownName.trim());
+					if (postingMatch && toolItem.status === "completed") {
+						const consumedMcp = consumeMatchingMcpResult(toolCallId, postingMatch[1]);
+						if (consumedMcp && !consumedMcp.succeeded) erroredCallIds.add(toolCallId);
+						if (!erroredCallIds.has(toolCallId)) {
+							const postedText = postedTextByCallId.get(toolCallId) ?? consumedMcp?.postedText;
+							const messageId = extractSentEventIds(toolItem.output)[0] ?? extractSentEventIdFromMcpResult(update.rawOutput) ?? consumedMcp?.sentMessageId;
+							if (postedText) {
+								const existingPosted = replacedMessageByCallId.get(toolCallId);
+								if (existingPosted) {
+									existingPosted.text = postedText;
+									if (messageId) existingPosted.messageId = messageId;
+								} else {
+									const msgItem = {
+										id: toolItem.id,
+										at: toolItem.at,
+										type: "message",
+										text: postedText,
+										posted: true,
+										...messageId ? { messageId } : {}
+									};
+									replacedMessageByCallId.set(toolCallId, msgItem);
+									const idx = turn.items.indexOf(toolItem);
+									if (idx >= 0) turn.items[idx] = msgItem;
+									else turn.items.push(msgItem);
+								}
+							}
 						}
 					}
 					changed = true;
@@ -3233,14 +4286,19 @@ function createTranscriptStore(storage) {
 		}
 		function recordSteer(steerInput) {
 			if (finished) return;
+			if (steerInput.triggeringEventIds) {
+				for (const id of steerInput.triggeringEventIds) if (id && !turn.triggeringEventIds.includes(id)) turn.triggeringEventIds.push(id);
+			}
+			const steerSections = parsePromptSections(steerInput.text);
+			const steerDisplay = extractPromptDisplay(steerInput.text, steerSections, steerInput.author, steerInput.authorPubkey);
 			turn.items.push({
 				id: nextItemId(),
 				at: Date.now(),
 				type: "prompt",
-				text: steerInput.text,
-				...steerInput.author ? { author: steerInput.author } : {},
-				...steerInput.authorPubkey ? { authorPubkey: steerInput.authorPubkey } : {},
-				sections: parsePromptSections(steerInput.text),
+				text: steerDisplay.text,
+				...steerDisplay.author ? { author: steerDisplay.author } : {},
+				...steerDisplay.authorPubkey ? { authorPubkey: steerDisplay.authorPubkey } : {},
+				sections: steerSections,
 				steer: true
 			});
 			bumpRevision(input.agentKey);
@@ -3260,6 +4318,7 @@ function createTranscriptStore(storage) {
 					const item = turn.items[i];
 					if (item.type === "message" && !item.posted) {
 						item.posted = true;
+						if (result.fallbackReplyMessageId) item.messageId = result.fallbackReplyMessageId;
 						marked = true;
 						break;
 					}
@@ -3269,7 +4328,8 @@ function createTranscriptStore(storage) {
 					at: endedAt,
 					type: "message",
 					text: result.fallbackReplyPosted,
-					posted: true
+					posted: true,
+					...result.fallbackReplyMessageId ? { messageId: result.fallbackReplyMessageId } : {}
 				});
 			}
 			if (result.outcome === "stopped" || result.outcome === "error") {
@@ -3293,40 +4353,73 @@ function createTranscriptStore(storage) {
 		return {
 			turnId,
 			recordSteer,
+			recordMcpToolResult,
 			handleUpdate,
 			handlePermission,
 			finish
 		};
 	}
-	async function readTurns(agentKey, signal) {
+	async function readTurns(agentKey, signal, options) {
 		if (signal?.aborted) return void 0;
-		const pendingWrite = writeQueuesByAgent.get(agentKey);
-		if (pendingWrite) await pendingWrite.catch(() => {});
-		if (signal?.aborted) return void 0;
-		const persisted = parsePersistedTurns(await storage.read(transcriptStorageKey(agentKey)));
+		const persisted = await loadPersistedTurns(agentKey);
 		if (signal?.aborted) return void 0;
 		const active = activeByAgent.get(agentKey);
-		if (!active || active.size === 0) return persisted;
-		const seenIds = new Set(persisted.map((t) => t.turnId));
-		const combined = [...persisted];
-		for (const liveTurn of active.values()) if (!seenIds.has(liveTurn.turnId)) combined.push(cloneTurn(liveTurn));
-		return combined;
+		let combined;
+		if (!active || active.size === 0) combined = persisted;
+		else {
+			const seenIds = new Set(persisted.map((t) => t.turnId));
+			const next = [...persisted];
+			for (const liveTurn of active.values()) if (!seenIds.has(liveTurn.turnId)) next.push(cloneTurn(liveTurn));
+			combined = next;
+		}
+		return filterTurnsForConversation(combined, options?.conversationKey);
 	}
-	async function read(agentKey, signal) {
-		const turns = await readTurns(agentKey, signal);
+	async function read(agentKey, signal, options) {
+		const turns = await readTurns(agentKey, signal, options);
 		if (!turns) return void 0;
+		if (options?.conversationKey && turns.length === 0 && !options.working) return;
 		return { turns };
 	}
-	async function readLatest(agentKey, signal) {
-		return await readTurns(agentKey, signal);
+	async function readLatest(agentKey, signal, options) {
+		return await readTurns(agentKey, signal, options);
 	}
-	function getLiveStatus(agentKey) {
-		const activeCount = activeByAgent.get(agentKey)?.size ?? 0;
+	function getLiveStatus(agentKey, conversationKey) {
+		const active = activeByAgent.get(agentKey);
+		let activeCount = 0;
+		if (active) {
+			if (!conversationKey) activeCount = active.size;
+			else for (const turn of active.values()) if (conversationKeyForTurn(turn) === conversationKey) activeCount += 1;
+		}
 		return {
 			working: activeCount > 0,
 			revision: revisionsByAgent.get(agentKey) ?? 0,
 			activeTurns: activeCount
 		};
+	}
+	function getHydratedTurns(agentKey) {
+		const persisted = persistedCacheByAgent.get(agentKey);
+		const active = activeByAgent.get(agentKey);
+		const activeList = active ? Array.from(active.values()) : [];
+		if (persisted === void 0) return {
+			hydrated: false,
+			turns: activeList
+		};
+		if (activeList.length === 0) return {
+			hydrated: true,
+			turns: persisted
+		};
+		const seenIds = new Set(persisted.map((t) => t.turnId));
+		const combined = [...persisted];
+		for (const liveTurn of activeList) if (!seenIds.has(liveTurn.turnId)) combined.push(liveTurn);
+		return {
+			hydrated: true,
+			turns: combined
+		};
+	}
+	async function ensureHydrated(agentKey) {
+		const wasCached = persistedCacheByAgent.has(agentKey);
+		await loadPersistedTurns(agentKey);
+		if (!wasCached) bumpRevision(agentKey);
 	}
 	function subscribe(agentKey, listener) {
 		let set = listenersByAgent.get(agentKey);
@@ -3345,8 +4438,11 @@ function createTranscriptStore(storage) {
 	async function retire(agentKey) {
 		retireGenerationByAgent.set(agentKey, (retireGenerationByAgent.get(agentKey) ?? 0) + 1);
 		activeByAgent.delete(agentKey);
+		persistedCacheByAgent.set(agentKey, []);
+		hydratePromisesByAgent.delete(agentKey);
 		await enqueueWrite(agentKey, async () => {
 			await storage.set(transcriptStorageKey(agentKey), null);
+			persistedCacheByAgent.set(agentKey, []);
 		});
 		bumpRevision(agentKey);
 	}
@@ -3354,6 +4450,8 @@ function createTranscriptStore(storage) {
 		for (const timer of notifyTimersByAgent.values()) clearTimeout(timer);
 		notifyTimersByAgent.clear();
 		activeByAgent.clear();
+		persistedCacheByAgent.clear();
+		hydratePromisesByAgent.clear();
 		listenersByAgent.clear();
 	}
 	return {
@@ -3361,14 +4459,271 @@ function createTranscriptStore(storage) {
 		read,
 		readLatest,
 		getLiveStatus,
+		getHydratedTurns,
+		ensureHydrated,
 		subscribe,
 		retire,
 		dispose
 	};
 }
-function createActivityTab(ctx, store) {
+function shortConversationId(id) {
+	return id.length > 8 ? id.slice(0, 8) : id;
+}
+function formatRowTimestamp(ms) {
+	if (!ms || !Number.isFinite(ms)) return void 0;
+	try {
+		return new Date(ms).toLocaleString(void 0, {
+			month: "short",
+			day: "numeric",
+			hour: "numeric",
+			minute: "2-digit"
+		});
+	} catch {
+		return;
+	}
+}
+function formatActivityRowTitle(row) {
+	if (row.standalone) return "Standalone runs";
+	const channelLabel = row.where || (row.channelId ? shortConversationId(row.channelId) : "Conversation");
+	if (row.root) return `${channelLabel} · Thread ${shortConversationId(row.root)}`;
+	return channelLabel;
+}
+function buildConversationRows(input) {
+	const byKey = /* @__PURE__ */ new Map();
+	for (const session of input.sessionsList) {
+		const key = session.root ? `${session.channelId}/${session.root}` : session.channelId;
+		const where = input.getConversationLabel?.(input.agentKey, key) ?? input.getConversationLabel?.(input.agentKey, session.channelId);
+		byKey.set(key, {
+			key,
+			channelId: session.channelId,
+			...session.root ? { root: session.root } : {},
+			...where ? { where } : {},
+			...session.at !== void 0 ? { at: session.at } : {},
+			status: session.status === "Working" ? "Working" : "Idle",
+			hasActivity: true
+		});
+	}
+	for (const turn of input.turns) {
+		const key = conversationKeyForTurn(turn);
+		const isStandalone = key === STANDALONE_CONVERSATION_KEY;
+		const existing = byKey.get(key);
+		const turnAt = turn.endedAt ?? turn.startedAt;
+		const turnWorking = turn.partial && !turn.endedAt;
+		const turnLabel = turn.where ?? (!isStandalone ? input.getConversationLabel?.(input.agentKey, key) ?? extractChannelLabelFromSections(turn.items.filter((item) => item.type === "prompt").flatMap((item) => item.sections)) : void 0);
+		if (existing) byKey.set(key, {
+			...existing,
+			...existing.where ? {} : turnLabel ? { where: turnLabel } : {},
+			at: Math.max(existing.at ?? 0, turnAt),
+			status: existing.status === "Working" || turnWorking ? "Working" : "Idle",
+			hasActivity: true
+		});
+		else byKey.set(key, {
+			key,
+			channelId: turn.channelId,
+			...typeof turn.threadRootId === "string" && turn.threadRootId.length > 0 ? { root: turn.threadRootId } : {},
+			...isStandalone ? { standalone: true } : {},
+			...turnLabel ? { where: turnLabel } : {},
+			at: turnAt,
+			status: turnWorking ? "Working" : "Idle",
+			hasActivity: true
+		});
+	}
+	return Array.from(byKey.values()).sort((a, b) => {
+		const workingDiff = Number(b.status === "Working") - Number(a.status === "Working");
+		if (workingDiff !== 0) return workingDiff;
+		const sameChannelDiff = Number(Boolean(input.openedChannelId && b.channelId === input.openedChannelId)) - Number(Boolean(input.openedChannelId && a.channelId === input.openedChannelId));
+		const atDiff = (b.at ?? 0) - (a.at ?? 0);
+		if (atDiff !== 0) return atDiff;
+		return sameChannelDiff;
+	});
+}
+function createActivityTab(ctx, store, options) {
 	const React = ctx.react;
-	function ActivityTab(props) {
+	function renderActionButton(label, ariaLabel, onClick) {
+		let HostButton;
+		try {
+			HostButton = (ctx.reflect?.get?.("ui"))?.Button;
+		} catch {
+			HostButton = void 0;
+		}
+		if (HostButton) return /* @__PURE__ */ React.createElement(HostButton, {
+			type: "button",
+			variant: "subtle",
+			size: "sm",
+			"aria-label": ariaLabel,
+			onClick
+		}, label);
+		return /* @__PURE__ */ React.createElement("button", {
+			type: "button",
+			className: "buzz-button",
+			"aria-label": ariaLabel,
+			onClick
+		}, label);
+	}
+	function ActivityDirectoryView(props) {
+		const { agent, conversation, initialTranscript, close, openConversation, TranscriptPanel, Subview, useOpenTranscript } = props;
+		const [, setTick] = React.useState(0);
+		const [refreshNonce, setRefreshNonce] = React.useState(0);
+		React.useEffect(() => {
+			const bump = () => setTick((n) => n + 1);
+			const unsubStore = store.subscribe(agent.key, bump);
+			const unsubSessions = options?.sessions?.subscribe(bump);
+			store.ensureHydrated(agent.key);
+			return () => {
+				unsubStore();
+				unsubSessions?.();
+			};
+		}, [agent.key]);
+		const liveStatus = store.getLiveStatus(agent.key);
+		const hydratedState = store.getHydratedTurns(agent.key);
+		const sessionsList = options?.sessions?.list(agent.key) ?? [];
+		const rows = buildConversationRows({
+			agentKey: agent.key,
+			sessionsList,
+			turns: hydratedState.turns,
+			getConversationLabel: options?.getConversationLabel,
+			openedChannelId: conversation?.channelId
+		});
+		const scope = normalizeConfig(agent.config).scope;
+		const here = conversation ? (() => {
+			const threadKey = conversation.rootId ? `${conversation.channelId}/${conversation.rootId}` : void 0;
+			const matched = (threadKey ? rows.find((row) => row.key === threadKey) : void 0) ?? rows.find((row) => row.key === conversation.channelId);
+			if (matched) return matched;
+			const fallbackRoot = scope === "thread" ? conversation.rootId : void 0;
+			const fallbackKey = fallbackRoot ? `${conversation.channelId}/${fallbackRoot}` : conversation.channelId;
+			const where = options?.getConversationLabel?.(agent.key, fallbackKey) ?? options?.getConversationLabel?.(agent.key, conversation.channelId);
+			return {
+				key: fallbackKey,
+				channelId: conversation.channelId,
+				...fallbackRoot ? { root: fallbackRoot } : {},
+				...where ? { where } : {},
+				hasActivity: false
+			};
+		})() : void 0;
+		const searching = !hydratedState.hydrated && !here?.hasActivity;
+		const { open, show, back } = useOpenTranscript(conversation, formatActivityRowTitle, initialTranscript ? {
+			initial: here?.hasActivity ? here : void 0,
+			searching,
+			opening: initialTranscript.opening,
+			done: initialTranscript.done
+		} : void 0, close);
+		const selectedRow = open && (rows.find((row) => row.key === open.key) ?? (here && here.key === open.key ? here : open));
+		const recentRows = rows.filter((row) => row.key !== here?.key).slice(0, CONVERSATION_ROW_LIMIT);
+		const selectedStatus = selectedRow ? store.getLiveStatus(agent.key, selectedRow.key) : void 0;
+		const selectedWorking = Boolean(selectedRow && (selectedRow.status === "Working" || selectedStatus?.working));
+		const currentPlaceLabel = here?.root ? "thread" : "channel";
+		if (agent.protection) return /* @__PURE__ */ React.createElement("div", {
+			"data-buzz-ui": "",
+			style: {
+				padding: "var(--space-4, 16px)",
+				color: "var(--text-secondary, inherit)"
+			}
+		}, /* @__PURE__ */ React.createElement("p", null, PROTECTION_UNAVAILABLE));
+		return /* @__PURE__ */ React.createElement("div", {
+			"data-buzz-ui": "",
+			style: {
+				display: "flex",
+				flexDirection: "column",
+				gap: "var(--space-4, 16px)"
+			}
+		}, here ? /* @__PURE__ */ React.createElement("section", { style: {
+			display: "flex",
+			flexDirection: "column",
+			gap: "var(--space-2, 8px)"
+		} }, /* @__PURE__ */ React.createElement("h3", { style: {
+			margin: 0,
+			fontSize: "0.875rem",
+			fontWeight: 600
+		} }, `This ${currentPlaceLabel}`), /* @__PURE__ */ React.createElement("div", {
+			className: "ui-card",
+			style: { padding: "var(--space-3, 12px)" }
+		}, /* @__PURE__ */ React.createElement("div", { style: {
+			display: "flex",
+			alignItems: "center",
+			justifyContent: "space-between",
+			gap: "var(--space-3, 12px)"
+		} }, /* @__PURE__ */ React.createElement("div", { style: {
+			minWidth: 0,
+			flex: 1
+		} }, /* @__PURE__ */ React.createElement("div", { style: { fontWeight: 600 } }, here.hasActivity ? formatActivityRowTitle(here) : `No Antigravity session here yet`), /* @__PURE__ */ React.createElement("div", { style: {
+			fontSize: "0.85em",
+			color: "var(--text-secondary, inherit)",
+			marginTop: "2px"
+		} }, here.hasActivity ? [here.status, formatRowTimestamp(here.at) ? `Last active ${formatRowTimestamp(here.at)}` : void 0].filter(Boolean).join(" · ") || "Antigravity session" : searching ? "Looking for an Antigravity session…" : `One starts when you mention this agent in this ${currentPlaceLabel}.`)), here.hasActivity ? /* @__PURE__ */ React.createElement("div", { style: {
+			display: "flex",
+			gap: "var(--space-2, 8px)",
+			flexShrink: 0
+		} }, renderActionButton("View transcript", `View transcript: ${formatActivityRowTitle(here)}`, () => show(here))) : null))) : null, /* @__PURE__ */ React.createElement("section", { style: {
+			display: "flex",
+			flexDirection: "column",
+			gap: "var(--space-2, 8px)"
+		} }, /* @__PURE__ */ React.createElement("h3", { style: {
+			margin: 0,
+			fontSize: "0.875rem",
+			fontWeight: 600
+		} }, "Recent conversations"), /* @__PURE__ */ React.createElement("div", {
+			className: "ui-card",
+			style: { padding: "var(--space-3, 12px)" }
+		}, recentRows.length > 0 ? /* @__PURE__ */ React.createElement("ul", { style: {
+			listStyle: "none",
+			margin: 0,
+			padding: 0,
+			display: "flex",
+			flexDirection: "column",
+			gap: "var(--space-3, 12px)"
+		} }, recentRows.map((row) => {
+			const rowTitle = formatActivityRowTitle(row);
+			const subtitleParts = [
+				row.standalone ? "Watch or timer" : row.root ? `Thread ${shortConversationId(row.root)}` : "Channel",
+				row.status,
+				formatRowTimestamp(row.at)
+			].filter(Boolean);
+			return /* @__PURE__ */ React.createElement("li", {
+				key: row.key,
+				style: {
+					display: "flex",
+					alignItems: "center",
+					justifyContent: "space-between",
+					gap: "var(--space-3, 12px)"
+				}
+			}, /* @__PURE__ */ React.createElement("div", { style: {
+				minWidth: 0,
+				flex: 1
+			} }, /* @__PURE__ */ React.createElement("div", { style: { fontWeight: 500 } }, rowTitle), /* @__PURE__ */ React.createElement("div", { style: {
+				fontSize: "0.85em",
+				color: "var(--text-secondary, inherit)",
+				marginTop: "2px"
+			} }, subtitleParts.join(" · "))), /* @__PURE__ */ React.createElement("div", { style: {
+				display: "flex",
+				gap: "var(--space-2, 8px)",
+				flexShrink: 0
+			} }, openConversation && row.channelId ? renderActionButton("Open", `Open conversation: ${rowTitle}`, () => openConversation(row.channelId, row.root)) : null, renderActionButton("View transcript", `View transcript: ${rowTitle}`, () => show(row))));
+		})) : /* @__PURE__ */ React.createElement("p", { style: {
+			margin: 0,
+			color: "var(--text-secondary, inherit)"
+		} }, hydratedState.hydrated ? "No other conversations saved in this app yet." : "Loading saved conversations…"))), selectedRow ? /* @__PURE__ */ React.createElement(Subview, {
+			title: formatActivityRowTitle(selectedRow),
+			backLabel: "Back to profile",
+			onBack: back
+		}, /* @__PURE__ */ React.createElement(TranscriptPanel, {
+			key: `${agent.key}:${selectedRow.key}`,
+			agent,
+			read: (signal) => store.read(agent.key, signal, {
+				conversationKey: selectedRow.key,
+				working: selectedWorking
+			}),
+			readLatest: (signal) => store.readLatest(agent.key, signal, { conversationKey: selectedRow.key }),
+			readKey: `antigravity:${agent.key}:${selectedRow.key}`,
+			readAgain: `${liveStatus.revision}:${refreshNonce}`,
+			onRefreshRequested: () => setRefreshNonce((n) => n + 1),
+			working: selectedWorking,
+			refreshWhileWorking: true,
+			reading: "Loading Antigravity activity…",
+			missing: "No Antigravity turns are stored for this conversation on this computer.",
+			failed: "Could not load Antigravity activity"
+		})) : null);
+	}
+	function ActivityLegacyTab(props) {
 		const { agent, initialTranscript } = props;
 		const [, setTick] = React.useState(0);
 		const [refreshNonce, setRefreshNonce] = React.useState(0);
@@ -3415,6 +4770,16 @@ function createActivityTab(ctx, store) {
 			missing: "No Antigravity activity recorded yet.",
 			failed: "Could not load Antigravity activity."
 		});
+	}
+	function ActivityTab(props) {
+		const ui = ctx.agents.ui;
+		if (ui?.Transcript && typeof ui.Subview === "function" && typeof ui.useOpenTranscript === "function") return ActivityDirectoryView({
+			...props,
+			TranscriptPanel: ui.Transcript,
+			Subview: ui.Subview,
+			useOpenTranscript: ui.useOpenTranscript
+		});
+		return ActivityLegacyTab(props);
 	}
 	return {
 		id: "activity",
@@ -3524,6 +4889,7 @@ function findSelectedModel(catalog, configuredModel) {
 	return catalog.models.find((m) => m.id === effectiveId);
 }
 function resolveEffortAfterModelChange(catalog, nextModelId, currentEffort) {
+	if (isRouteModel(nextModelId)) return "";
 	const trimmedEffort = currentEffort.trim();
 	if (!trimmedEffort) return "";
 	const nextModel = findSelectedModel(catalog, nextModelId);
@@ -3562,6 +4928,19 @@ function groupModelsByFamily(models) {
 function createAntigravityUi(deps) {
 	const { ctx, provider, ensureChecked, getVersionText, getDefaults, saveDefaults, subscribeDefaults, models, onRuntimeConfigChanged } = deps;
 	const React = ctx.react;
+	const SETTINGS_DRAFT_EXPIRE_MS = 100;
+	function reconcileDraftWithSaved(stored, nextSaved) {
+		return {
+			model: stored.draft.model === stored.base.model ? nextSaved.model : stored.draft.model,
+			effort: stored.draft.effort === stored.base.effort ? nextSaved.effort : stored.draft.effort,
+			instructions: stored.draft.instructions === stored.base.instructions ? nextSaved.instructions : stored.draft.instructions,
+			workspace: stored.draft.workspace === stored.base.workspace ? nextSaved.workspace : stored.draft.workspace,
+			scope: stored.draft.scope === stored.base.scope ? nextSaved.scope : stored.draft.scope,
+			sandbox: stored.draft.sandbox === stored.base.sandbox ? nextSaved.sandbox : stored.draft.sandbox,
+			minimalPrompt: stored.draft.minimalPrompt === stored.base.minimalPrompt ? nextSaved.minimalPrompt : stored.draft.minimalPrompt,
+			includeDefaultCustomizations: stored.draft.includeDefaultCustomizations === stored.base.includeDefaultCustomizations ? nextSaved.includeDefaultCustomizations : stored.draft.includeDefaultCustomizations
+		};
+	}
 	let sharedCatalog = EMPTY_MODELS;
 	const catalogListeners = /* @__PURE__ */ new Set();
 	const settingsDrafts = /* @__PURE__ */ new Map();
@@ -3963,16 +5342,17 @@ function createAntigravityUi(deps) {
 		}, m.label)));
 	}
 	function ThinkingSelect({ catalog, selectedModelId, value, disabled, variant = "field", onSelect }) {
-		const selectedModel = findSelectedModel(catalog, selectedModelId);
+		const routeSelected = isRouteModel(selectedModelId);
+		const selectedModel = routeSelected ? void 0 : findSelectedModel(catalog, selectedModelId);
 		const efforts = selectedModel?.efforts ?? [];
 		const trimmed = value.trim();
-		const effectiveValue = efforts.some((e) => e.id === trimmed) ? trimmed : "";
+		const effectiveValue = !routeSelected && efforts.some((e) => e.id === trimmed) ? trimmed : "";
 		const defaultEffort = selectedModel?.effort ? efforts.find((e) => e.id === selectedModel.effort) : void 0;
-		const defaultLabel = efforts.length === 0 ? selectedModel ? "Automatic" : "Default" : defaultEffort ? `${defaultEffort.label} · Default` : "Automatic";
+		const defaultLabel = routeSelected ? "Automatic" : efforts.length === 0 ? selectedModel ? "Automatic" : "Default" : defaultEffort ? `${defaultEffort.label} · Default` : "Automatic";
 		return /* @__PURE__ */ React.createElement(UiSelect, {
 			ariaLabel: "Thinking level",
 			value: effectiveValue,
-			disabled: Boolean(disabled || efforts.length === 0),
+			disabled: Boolean(disabled || routeSelected || efforts.length === 0),
 			variant,
 			onChange: onSelect
 		}, /* @__PURE__ */ React.createElement("option", { value: "" }, defaultLabel), efforts.map((effort) => /* @__PURE__ */ React.createElement("option", {
@@ -4143,13 +5523,56 @@ function createAntigravityUi(deps) {
 		const { agent, save, settingsHost, settingsSection, settingsContent } = props;
 		const savedConfig = normalizeConfig(agent.config);
 		const snap = useProviderSnapshot({ skipAutoCheck: Boolean(agent.protection) });
-		const [draft, setDraft] = React.useState(() => settingsDrafts.get(agent.key) ?? savedConfig);
+		const [draft, setDraft] = React.useState(() => {
+			const stored = settingsDrafts.get(agent.key);
+			if (!stored) return savedConfig;
+			return reconcileDraftWithSaved(stored, savedConfig);
+		});
 		const [saving, setSaving] = React.useState(false);
 		const [saveError, setSaveError] = React.useState(null);
 		React.useEffect(() => {
+			let entry = settingsDrafts.get(agent.key);
+			if (entry) {
+				if (entry.expireTimer !== void 0) {
+					clearTimeout(entry.expireTimer);
+					entry.expireTimer = void 0;
+				}
+				entry.activeMounts += 1;
+			} else {
+				entry = {
+					base: savedConfig,
+					draft: savedConfig,
+					activeMounts: 1
+				};
+				settingsDrafts.set(agent.key, entry);
+			}
+			return () => {
+				const current = settingsDrafts.get(agent.key);
+				if (!current) return;
+				current.activeMounts = Math.max(0, current.activeMounts - 1);
+				if (current.activeMounts === 0) {
+					if (configsEqual(current.draft, current.base)) {
+						if (current.expireTimer !== void 0) clearTimeout(current.expireTimer);
+						settingsDrafts.delete(agent.key);
+						return;
+					}
+					if (current.expireTimer !== void 0) clearTimeout(current.expireTimer);
+					current.expireTimer = setTimeout(() => {
+						const latest = settingsDrafts.get(agent.key);
+						if (latest === current && latest.activeMounts === 0) settingsDrafts.delete(agent.key);
+					}, SETTINGS_DRAFT_EXPIRE_MS);
+					if (typeof current.expireTimer === "object" && "unref" in current.expireTimer) current.expireTimer.unref?.();
+				}
+			};
+		}, [agent.key]);
+		React.useEffect(() => {
 			const stored = settingsDrafts.get(agent.key);
-			if (stored) setDraft(stored);
-			else setDraft(normalizeConfig(agent.config));
+			if (stored) {
+				const reconciled = reconcileDraftWithSaved(stored, savedConfig);
+				stored.base = savedConfig;
+				stored.draft = reconciled;
+				setDraft(reconciled);
+			} else setDraft(savedConfig);
 		}, [
 			agent.key,
 			savedConfig.model,
@@ -4165,7 +5588,11 @@ function createAntigravityUi(deps) {
 		const agentsMd = useWorkspaceAgentsMd(draft.workspace);
 		const workspaceValid = isValidWorkspace(draft.workspace);
 		const dirty = !configsEqual(draft, savedConfig);
+		const hasPendingHostSave = typeof settingsHost?.pendingSave === "function";
+		const dirtyForSave = dirty || hasPendingHostSave;
+		const canSave = dirtyForSave && workspaceValid && !saving;
 		const fullAccess = !draft.sandbox;
+		const formId = `antigravity-settings-form-${agent.key}-${settingsSection ?? "all"}`;
 		const updateDraft = (patch) => {
 			setSaveError(null);
 			setDraft((prev) => {
@@ -4173,13 +5600,28 @@ function createAntigravityUi(deps) {
 					...prev,
 					...patch
 				};
-				if (configsEqual(next, savedConfig)) settingsDrafts.delete(agent.key);
-				else settingsDrafts.set(agent.key, next);
+				const existing = settingsDrafts.get(agent.key);
+				if (existing) {
+					if (existing.expireTimer !== void 0) {
+						clearTimeout(existing.expireTimer);
+						existing.expireTimer = void 0;
+					}
+					existing.base = savedConfig;
+					existing.draft = next;
+				} else settingsDrafts.set(agent.key, {
+					base: savedConfig,
+					draft: next,
+					activeMounts: 1
+				});
 				return next;
 			});
 		};
 		const handleReset = () => {
-			settingsDrafts.delete(agent.key);
+			const existing = settingsDrafts.get(agent.key);
+			if (existing) {
+				existing.base = savedConfig;
+				existing.draft = savedConfig;
+			}
 			setSaveError(null);
 			setDraft(savedConfig);
 		};
@@ -4196,7 +5638,11 @@ function createAntigravityUi(deps) {
 			try {
 				if (typeof settingsHost?.pendingSave === "function") await settingsHost.pendingSave(nextToSave);
 				else await save(nextToSave);
-				settingsDrafts.delete(agent.key);
+				const existing = settingsDrafts.get(agent.key);
+				if (existing) {
+					existing.base = nextToSave;
+					existing.draft = nextToSave;
+				}
 				setDraft(nextToSave);
 				if (runtimeChanged) await onRuntimeConfigChanged(agent.key, {
 					sandbox: nextToSave.sandbox,
@@ -4212,7 +5658,9 @@ function createAntigravityUi(deps) {
 		};
 		const showIdentity = settingsSection === void 0 || settingsSection === "identity";
 		const showRuntime = settingsSection === void 0 || settingsSection === "runtime";
+		const HostSaveButton = ctx.agents?.ui?.SaveButton;
 		return /* @__PURE__ */ React.createElement("form", {
+			id: formId,
 			"data-buzz-ui": "",
 			onSubmit: handleSave,
 			style: {
@@ -4327,7 +5775,20 @@ function createAntigravityUi(deps) {
 			className: "buzz-field-error",
 			role: "alert",
 			style: { margin: 0 }
-		}, saveError) : null, /* @__PURE__ */ React.createElement("div", { style: {
+		}, saveError) : null, HostSaveButton ? /* @__PURE__ */ React.createElement(React.Fragment, null, dirty ? /* @__PURE__ */ React.createElement("div", { style: {
+			display: "flex",
+			justifyContent: "flex-end"
+		} }, /* @__PURE__ */ React.createElement(UiButton, {
+			variant: "subtle",
+			type: "button",
+			disabled: saving,
+			onClick: handleReset
+		}, "Reset")) : null, /* @__PURE__ */ React.createElement(HostSaveButton, {
+			form: formId,
+			saving,
+			disabled: !canSave,
+			dirty: dirtyForSave
+		})) : /* @__PURE__ */ React.createElement("div", { style: {
 			display: "flex",
 			justifyContent: "flex-end",
 			gap: "var(--space-2, 8px)"
@@ -4340,7 +5801,7 @@ function createAntigravityUi(deps) {
 			variant: "prominent",
 			type: "submit",
 			loading: saving,
-			disabled: !dirty || saving || !workspaceValid
+			disabled: !canSave
 		}, "Save")));
 	}
 	function ProviderDefaultControl({ onConfigure }) {
@@ -4372,6 +5833,16 @@ function createAntigravityUi(deps) {
 			if (!saveDefaults) return;
 			saveDefaults(next).then(() => setSaveError(""), (err) => setSaveError(err instanceof Error ? err.message : String(err)));
 		};
+		const updateAnchorRect = () => {
+			const rect = triggerRef.current?.getBoundingClientRect?.();
+			if (rect) setAnchorRect({
+				top: rect.top,
+				bottom: rect.bottom,
+				left: rect.left,
+				right: rect.right
+			});
+		};
+		const activeFamilyModels = activeFamily ? families.find(([name]) => name === activeFamily)?.[1] ?? [] : [];
 		React.useEffect(() => {
 			if (!open) return void 0;
 			if (typeof document === "undefined") return void 0;
@@ -4380,37 +5851,88 @@ function createAntigravityUi(deps) {
 				if (target && containerRef.current && containerRef.current.contains(target)) return;
 				closeMenu();
 			};
+			const topRows = [
+				...families.map(([familyName]) => ({
+					id: `family:${familyName}`,
+					family: familyName
+				})),
+				{
+					id: "action:reset",
+					family: null
+				},
+				{
+					id: "action:configure",
+					family: null
+				}
+			];
 			const onKeyDown = (event) => {
 				if (event.key === "Escape") {
 					event.stopPropagation();
 					closeMenu();
 					triggerRef.current?.focus?.();
+					return;
+				}
+				if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+					if (topRows.length === 0) return;
+					event.preventDefault();
+					const currentIndex = topRows.findIndex((row) => row.id === hoveredRow);
+					const step = event.key === "ArrowDown" ? 1 : -1;
+					const nextIndex = currentIndex === -1 ? event.key === "ArrowDown" ? 0 : topRows.length - 1 : (currentIndex + step + topRows.length) % topRows.length;
+					const nextRow = topRows[nextIndex];
+					setHoveredRow(nextRow.id);
+					setActiveFamily(nextRow.family);
+					setActiveModelId(null);
+					return;
+				}
+				if (event.key === "ArrowRight") {
+					if (activeFamily && activeFamilyModels.length > 0 && !activeModelId) {
+						event.preventDefault();
+						const firstModel = activeFamilyModels[0];
+						setActiveModelId(firstModel.id);
+						setHoveredRow(`model:${firstModel.id}`);
+					}
+					return;
+				}
+				if (event.key === "ArrowLeft") {
+					if (activeModelId) {
+						event.preventDefault();
+						setActiveModelId(null);
+						if (activeFamily) setHoveredRow(`family:${activeFamily}`);
+					} else if (activeFamily) {
+						event.preventDefault();
+						setHoveredRow(`family:${activeFamily}`);
+						setActiveFamily(null);
+					}
 				}
 			};
 			document.addEventListener("mousedown", onPointerDown, true);
 			document.addEventListener("keydown", onKeyDown, true);
+			if (typeof window !== "undefined") window.addEventListener("resize", updateAnchorRect);
+			document.addEventListener("scroll", updateAnchorRect, true);
 			return () => {
 				document.removeEventListener("mousedown", onPointerDown, true);
 				document.removeEventListener("keydown", onKeyDown, true);
+				if (typeof window !== "undefined") window.removeEventListener("resize", updateAnchorRect);
+				document.removeEventListener("scroll", updateAnchorRect, true);
 			};
-		}, [open]);
+		}, [
+			open,
+			hoveredRow,
+			activeFamily,
+			activeModelId,
+			families.length,
+			activeFamilyModels.length
+		]);
 		const toggleMenu = () => {
 			if (open) {
 				closeMenu();
 				return;
 			}
-			const rect = triggerRef.current?.getBoundingClientRect?.();
-			if (rect) setAnchorRect({
-				top: rect.top,
-				bottom: rect.bottom,
-				left: rect.left,
-				right: rect.right
-			});
+			updateAnchorRect();
 			setActiveFamily(null);
 			setActiveModelId(null);
 			setOpen(true);
 		};
-		const activeFamilyModels = activeFamily ? families.find(([name]) => name === activeFamily)?.[1] ?? [] : [];
 		const activeModel = activeModelId ? activeFamilyModels.find((m) => m.id === activeModelId) ?? null : null;
 		const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
 		const vh = typeof window !== "undefined" ? window.innerHeight : 800;
@@ -4762,6 +6284,7 @@ function createAntigravityUi(deps) {
 		ProviderDefaultControl,
 		dispose() {
 			catalogListeners.clear();
+			for (const entry of settingsDrafts.values()) if (entry.expireTimer !== void 0) clearTimeout(entry.expireTimer);
 			settingsDrafts.clear();
 			sharedCatalog = EMPTY_MODELS;
 		}
@@ -4771,7 +6294,8 @@ function createAntigravityUi(deps) {
 var inject = [
 	"react",
 	"agents",
-	"host"
+	"host",
+	"conversation"
 ];
 function apply(ctx) {
 	const React = ctx.react;
@@ -4790,7 +6314,9 @@ function apply(ctx) {
 		models: providerRuntime.models,
 		onRuntimeConfigChanged: (agentKey, next) => runner.notifyRuntimeConfigSaved(agentKey, next)
 	});
+	const sopsCompletion = registerSopsCompletion(ctx);
 	ctx.effect(() => () => {
+		sopsCompletion.dispose();
 		uiViews.dispose();
 		return Promise.all([runner.dispose(), providerRuntime.dispose()]).then(() => void 0);
 	}, "antigravity-runtime");
@@ -4811,6 +6337,10 @@ function apply(ctx) {
 		icon: AntigravityIcon,
 		supportsGuardedWake: true,
 		resumes: true,
+		invocationRouting: true,
+		conversationFolders: true,
+		conversationSections: true,
+		notes: true,
 		timeoutMs: HANDOVER_TIMEOUT_MS,
 		skillFolders: SKILL_FOLDERS,
 		protectionUnavailable: PROTECTION_UNAVAILABLE,
@@ -4839,8 +6369,12 @@ function apply(ctx) {
 			title: "Settings",
 			role: "settings",
 			splitSettings: true,
+			reconcilesConfig: true,
 			component: uiViews.SettingsTab
-		}, createActivityTab(ctx, transcriptStore)],
+		}, createActivityTab(ctx, transcriptStore, {
+			sessions: runner.sessions,
+			getConversationLabel: runner.getConversationLabel
+		})],
 		async readFile(agent, filePath, signal) {
 			signal.throwIfAborted();
 			if (agent.protection) throw new Error(PROTECTION_UNAVAILABLE);

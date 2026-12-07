@@ -1107,4 +1107,173 @@ describe("Antigravity Create, Settings, AGENTS.md status & Sandbox UI via apply(
     mounted.unmount();
     await harness.dispose();
   });
+
+  it("disables CreateThinking on route:* models, reconciles external savedConfig changes, expires drafts after 100ms unmount, renders SaveButton, and navigates DefaultControl via keyboard", async () => {
+    const plugin = await loadPlugin();
+    const fakeReact = createStatefulFakeReact();
+    const harness = createFakeBuzzContext({
+      react: fakeReact.react,
+      capabilities: { saveButtonUi: true },
+      commands: { "agy-version": "1.5.18\n" },
+      onSpawn: () => ({
+        handlers: {
+          "session/new": () => ({
+            sessionId: "ui-route-probe",
+            configOptions: [
+              {
+                id: "model",
+                category: "model",
+                currentValue: "gemini-4-pro",
+                options: [{ value: "gemini-4-pro", name: "Gemini 4 Pro" }],
+              },
+              {
+                id: "thought_level",
+                category: "thought_level",
+                currentValue: "medium",
+                options: [
+                  { value: "low", name: "Low" },
+                  { value: "medium", name: "Medium" },
+                  { value: "high", name: "High" },
+                ],
+              },
+            ],
+          }),
+        },
+      }),
+    });
+
+    try {
+      await plugin.apply(harness.ctx);
+      const agentType = harness.getRegisteredType<AntigravityConfig>("antigravity");
+      await agentType.provider!.check();
+
+      const ThinkingComp = agentType.CreateThinking as (props: unknown) => unknown;
+      const routeThinkingMount = fakeReact.mount(ThinkingComp, {
+        config: {
+          ...agentType.defaults().config,
+          model: "route:balanced",
+          effort: "high",
+        },
+        disabled: false,
+        onChange: () => {},
+      });
+      await routeThinkingMount.flush();
+      const thinkingSelect = routeThinkingMount.find((n) => n.type === "select");
+      assert.ok(thinkingSelect);
+      assert.equal(thinkingSelect.props.disabled, true);
+      assert.match(extractText(thinkingSelect), /Automatic/);
+      routeThinkingMount.unmount();
+
+      const SettingsTabComp = agentType.tabs![0].component as (props: unknown) => unknown;
+      const initialSaved: AntigravityConfig = {
+        ...agentType.defaults().config,
+        model: "gemini-4-pro",
+        effort: "low",
+        instructions: "Initial inst",
+      };
+      const settingsMount = fakeReact.mount(SettingsTabComp, {
+        agent: createFakeAgent(initialSaved, { key: "agent-reconcile" }),
+        save: async () => {},
+      });
+      await settingsMount.flush();
+
+      const saveBtn = settingsMount.find((n) => n.type === "Buzz.SaveButton");
+      assert.ok(saveBtn, "SettingsTab must render ctx.agents.ui.SaveButton when provided");
+
+      // Edit instructions locally while keeping model untouched
+      const textarea = settingsMount.find((n) => n.type === "textarea");
+      assert.ok(textarea);
+      (textarea.props.onChange as (e: { target: { value: string } }) => void)({
+        target: { value: "Edited locally" },
+      });
+      await settingsMount.flush();
+
+      // External update arrives on savedConfig changing model -> adopts model, keeps Edited locally
+      settingsMount.rerender({
+        agent: createFakeAgent(
+          { ...initialSaved, model: "gemini-4-updated" },
+          { key: "agent-reconcile" },
+        ),
+        save: async () => {},
+      });
+      await settingsMount.flush();
+
+      const modelSelectAfter = settingsMount.find(
+        (n) => n.type === "select" && n.props["aria-label"] === "Model",
+      );
+      const textareaAfter = settingsMount.find((n) => n.type === "textarea");
+      assert.equal(modelSelectAfter?.props.value, "gemini-4-updated");
+      assert.equal(textareaAfter?.props.value, "Edited locally");
+
+      // Unmount and verify draft expires after 100ms window
+      settingsMount.unmount();
+      await new Promise((r) => setTimeout(r, 150));
+
+      const remounted = fakeReact.mount(SettingsTabComp, {
+        agent: createFakeAgent(
+          { ...initialSaved, model: "gemini-4-updated" },
+          { key: "agent-reconcile" },
+        ),
+        save: async () => {},
+      });
+      await remounted.flush();
+      assert.equal(remounted.find((n) => n.type === "textarea")?.props.value, "Initial inst");
+      remounted.unmount();
+
+      // Keyboard navigation check for ProviderDefaultControl
+      const listeners = new Map<string, Set<(ev: unknown) => void>>();
+      const prevDoc = (globalThis as Record<string, unknown>).document;
+      (globalThis as Record<string, unknown>).document = {
+        addEventListener: (type: string, fn: (ev: unknown) => void) => {
+          let set = listeners.get(type);
+          if (!set) {
+            set = new Set();
+            listeners.set(type, set);
+          }
+          set.add(fn);
+        },
+        removeEventListener: (type: string, fn: (ev: unknown) => void) => {
+          listeners.get(type)?.delete(fn);
+        },
+      };
+
+      try {
+        const ctrlMount = fakeReact.mount(
+          agentType.provider!.DefaultControl as (props: { onConfigure(): void }) => unknown,
+          { onConfigure: () => {} },
+        );
+        await ctrlMount.flush();
+        const trigger = ctrlMount.find(
+          (n) => n.type === "button" && n.props["aria-haspopup"] === "menu",
+        )!;
+        (trigger.props.onClick as () => void)();
+        await ctrlMount.flush();
+
+        const keyHandlers = Array.from(listeners.get("keydown") ?? []);
+        assert.ok(keyHandlers.length > 0);
+        const dispatchKey = async (key: string) => {
+          for (const h of Array.from(listeners.get("keydown") ?? [])) {
+            h({ key, preventDefault: () => {}, stopPropagation: () => {} });
+          }
+          await ctrlMount.flush();
+        };
+
+        await dispatchKey("ArrowDown");
+        assert.ok(ctrlMount.find((n) => n.props["aria-label"] === "Gemini models"));
+        await dispatchKey("ArrowRight");
+        assert.ok(ctrlMount.find((n) => n.props["aria-label"] === "Gemini 4 Pro thinking"));
+        await dispatchKey("Escape");
+        assert.equal(ctrlMount.find((n) => n.props.role === "menu"), undefined);
+        ctrlMount.unmount();
+      } finally {
+        if (prevDoc === undefined) {
+          delete (globalThis as Record<string, unknown>).document;
+        } else {
+          (globalThis as Record<string, unknown>).document = prevDoc;
+        }
+      }
+    } finally {
+      await harness.dispose();
+    }
+  });
 });

@@ -37,13 +37,95 @@ export const PROTECTION_UNAVAILABLE =
 export const MIGRATION_WARNING =
   "Switching to Antigravity starts fresh Antigravity sessions; prior harness conversation history is not transferred, and model/thinking selections reset to Antigravity defaults.";
 
-export const HANDOVER_TIMEOUT_MS = 2 * 60_000;
+/**
+ * Buzz's maximum allowed `timeoutMs` (`TIMEOUT_LIMIT_MS` = 30m); bounds only
+ * pre-handover steps (such as waiting for compaction) before `workingUntil(done)`.
+ * Once handed over, active and queued turns ignore `TimeoutError` and have no execution timeout.
+ */
+export const HANDOVER_TIMEOUT_MS = 30 * 60_000;
 
 export const SYNCED_SETTINGS_SCHEMA = {
   model: "string",
   effort: "string",
   scope: ["thread", "channel"],
 } as const;
+
+export const ROUTE_MODEL_PREFIX = "route:";
+
+export function routeOfModel(model: string | undefined): string | undefined {
+  const value = model?.trim();
+  return value?.startsWith(ROUTE_MODEL_PREFIX)
+    ? value.slice(ROUTE_MODEL_PREFIX.length) || undefined
+    : undefined;
+}
+
+export function isRouteModel(model: string | undefined): boolean {
+  return routeOfModel(model) !== undefined;
+}
+
+export function launchModelForConfig(model: string): string {
+  const trimmed = model.trim();
+  return isRouteModel(trimmed) ? "" : trimmed;
+}
+
+export function resolveTurnModelAndEffort(params: Readonly<{
+  deliveryModel: string;
+  deliveryEffort: string;
+  routedModel?: string;
+  routedEffort?: string;
+  inheritedStickyModel: string;
+  inheritedStickyEffort: string;
+  configModel: string;
+  configEffort: string;
+  providerDefaults?: Readonly<{ model: string; effort: string }>;
+}>): Readonly<{
+  stickyModel: string;
+  stickyEffort: string;
+  desiredModel: string;
+  desiredEffort: string;
+}> {
+  const deliveryModel = params.deliveryModel.trim();
+  const deliveryEffort = params.deliveryEffort.trim();
+  const routedModel = !deliveryModel ? launchModelForConfig(params.routedModel ?? "") : "";
+  const routedEffort =
+    !deliveryEffort && (!deliveryModel || routedModel === deliveryModel)
+      ? params.routedEffort?.trim() || ""
+      : "";
+  const inheritedStickyModel = launchModelForConfig(params.inheritedStickyModel);
+  const inheritedStickyEffort = inheritedStickyModel ? params.inheritedStickyEffort.trim() : "";
+  const configModel = launchModelForConfig(params.configModel);
+  const configEffort = configModel ? params.configEffort.trim() : "";
+  const providerDefaultModel = launchModelForConfig(params.providerDefaults?.model ?? "");
+
+  const stickyModel = deliveryModel || inheritedStickyModel;
+  // Do not carry an older model's sticky effort across an explicit switch to a different model.
+  const canKeepStickyEffort = !deliveryModel || deliveryModel === inheritedStickyModel;
+  const stickyEffort = deliveryEffort || (canKeepStickyEffort ? inheritedStickyEffort : "");
+
+  const turnPickModel = deliveryModel || routedModel;
+  const explicitModel = turnPickModel || stickyModel || configModel;
+  const desiredModel = explicitModel || providerDefaultModel;
+
+  const canUseTurnPickEffort =
+    !turnPickModel || !routedModel || turnPickModel === routedModel;
+  const canUseStickyEffort =
+    !turnPickModel || !stickyModel || turnPickModel === stickyModel;
+  const canUseConfigEffort =
+    (!turnPickModel && !stickyModel) ||
+    !configModel ||
+    (turnPickModel || stickyModel) === configModel;
+  const canUseProviderEffort =
+    !explicitModel || explicitModel === providerDefaultModel;
+
+  const desiredEffort =
+    deliveryEffort ||
+    (canUseTurnPickEffort ? routedEffort : "") ||
+    (canUseStickyEffort ? stickyEffort : "") ||
+    (canUseConfigEffort ? configEffort : "") ||
+    (canUseProviderEffort ? params.providerDefaults?.effort.trim() || "" : "");
+
+  return { stickyModel, stickyEffort, desiredModel, desiredEffort };
+}
 
 export function isValidWorkspace(value: unknown): value is string {
   if (typeof value !== "string") return false;

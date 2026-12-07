@@ -18,13 +18,15 @@ import type { ConversationBindingStore } from "./bindings.ts";
 import {
   normalizeConfig,
   PROTECTION_UNAVAILABLE,
+  resolveTurnModelAndEffort,
   type AntigravityConfig,
 } from "./config.ts";
+import type { AntigravityProviderDefaults } from "./provider.ts";
 import {
   DESKTOP_HOST_UNAVAILABLE,
   DISPOSED_RUNTIME_ERROR,
   isDesktopHost,
-  resolveWorkspaceDir,
+  resolveConversationWorkspaces,
   slotKeyFor,
 } from "./utils.ts";
 
@@ -32,6 +34,7 @@ export type SessionControlsDeps = Readonly<{
   ctx: Context;
   bridgePool: AcpBridgePool;
   bindings: ConversationBindingStore;
+  getProviderDefaults?: () => AntigravityProviderDefaults;
   isDisposed: () => boolean;
   isSlotActive: (slotKey: string) => boolean;
   interruptSlot: (slotKey: string) => Promise<void>;
@@ -189,26 +192,33 @@ export function createSessionControls(
           );
         }
 
-        const resolvedConfigWorkspace = await resolveWorkspaceDir(
-          deps.ctx.host,
+        const {
+          cwd,
+          agentWorkspace,
+          hasConversationFolder,
+        } = await resolveConversationWorkspaces(
+          deps.ctx,
+          agent.key,
+          place,
           config.workspace,
-          { create: true },
         );
         if (cancelRequested || deps.isDisposed()) {
           throw new Error("Antigravity session compaction was cancelled.");
         }
-        if (binding.workspace && binding.workspace !== resolvedConfigWorkspace) {
+        if (binding.workspace && binding.workspace !== cwd) {
           throw new Error(
             "The agent workspace changed since this Antigravity session was created. Start a new session or send a message first.",
           );
         }
-        const cwd = resolvedConfigWorkspace;
 
         lease = await deps.bridgePool.acquire(
           agent.key,
           config.sandbox,
           cwd,
           config.includeDefaultCustomizations,
+          hasConversationFolder && agentWorkspace !== cwd
+            ? { homeWorkspace: agentWorkspace, additionalDirs: [agentWorkspace] }
+            : undefined,
         );
         if (cancelRequested || deps.isDisposed()) {
           throw new Error("Antigravity session compaction was cancelled.");
@@ -250,9 +260,19 @@ export function createSessionControls(
           throw new Error("Antigravity session compaction was cancelled.");
         }
 
+        const resolvedCompactModels = resolveTurnModelAndEffort({
+          deliveryModel: "",
+          deliveryEffort: "",
+          inheritedStickyModel: binding.model?.trim() || "",
+          inheritedStickyEffort: binding.effort?.trim() || "",
+          configModel: config.model,
+          configEffort: config.effort,
+          providerDefaults: deps.getProviderDefaults?.(),
+        });
+
         await applySessionConfigOptions(client, activeSessionId, opened.sessionResult, {
-          model: config.model.trim(),
-          effort: config.effort.trim(),
+          model: resolvedCompactModels.desiredModel,
+          effort: resolvedCompactModels.desiredEffort,
         });
 
         if (cancelRequested || deps.isDisposed()) {
@@ -269,7 +289,12 @@ export function createSessionControls(
           );
         }
       } catch (err) {
-        if (err instanceof Error && /compaction|reopen|session|workspace/i.test(err.message)) {
+        if (
+          err instanceof Error &&
+          /compaction|reopen|session|workspace|folder|directory|not found|enoent/i.test(
+            err.message,
+          )
+        ) {
           throw err;
         }
         const detail = err instanceof Error ? err.message : String(err);

@@ -11,11 +11,16 @@ export type ConversationBinding = Readonly<{
   updatedAt: number;
   channelId?: string;
   root?: string;
+  where?: string;
+  model?: string;
+  effort?: string;
+  contextTokens?: number;
 }>;
 
 export type ActiveConversationInfo = Readonly<{
   channelId: string;
   root?: string;
+  where?: string;
   startedAt: number;
 }>;
 
@@ -34,6 +39,7 @@ export type ConversationBindingStore = Readonly<{
     info: ActiveConversationInfo,
   ): void;
   markInactive(agentKey: AgentKey, conversationKey: string): void;
+  getConversationLabel(agentKey: AgentKey, conversationKey: string): string | undefined;
   readonly sessions: AgentSessions;
 }>;
 
@@ -89,6 +95,20 @@ function parseBindingsJson(raw: string | null): Map<string, ConversationBinding>
         : {}),
       ...(typeof value.root === "string" && value.root.length > 0
         ? { root: value.root }
+        : {}),
+      ...(typeof value.where === "string" && value.where.trim().length > 0
+        ? { where: value.where.trim() }
+        : {}),
+      ...(typeof value.model === "string" && value.model.trim().length > 0
+        ? { model: value.model.trim() }
+        : {}),
+      ...(typeof value.effort === "string" && value.effort.trim().length > 0
+        ? { effort: value.effort.trim() }
+        : {}),
+      ...(typeof value.contextTokens === "number" &&
+      Number.isFinite(value.contextTokens) &&
+      value.contextTokens >= 0
+        ? { contextTokens: value.contextTokens }
         : {}),
     };
     entries.push([convKey, binding, index++]);
@@ -300,6 +320,14 @@ export function createConversationBindingStore(
       return result.map((r) => r.session);
     },
 
+    async ready(agentKey: AgentKey, _conversation: string): Promise<void> {
+      const pendingWrite = writeChains.get(agentKey);
+      if (pendingWrite) {
+        await pendingWrite.catch(() => {});
+      }
+      await ensureMap(agentKey);
+    },
+
     subscribe(listener: () => void): () => void {
       listeners.add(listener);
       return () => {
@@ -308,6 +336,24 @@ export function createConversationBindingStore(
     },
   };
 
+  function getConversationLabel(
+    agentKey: AgentKey,
+    conversationKey: string,
+  ): string | undefined {
+    const active = activeByAgent.get(agentKey)?.get(conversationKey)?.where;
+    if (active) return active;
+    const saved = readSyncMap(agentKey).get(conversationKey)?.where;
+    if (saved) return saved;
+    const parsed = parseConversationKey(conversationKey);
+    if (parsed.root) {
+      return (
+        activeByAgent.get(agentKey)?.get(parsed.channelId)?.where ??
+        readSyncMap(agentKey).get(parsed.channelId)?.where
+      );
+    }
+    return undefined;
+  }
+
   return {
     get,
     set,
@@ -315,6 +361,7 @@ export function createConversationBindingStore(
     clearAgent,
     markActive,
     markInactive,
+    getConversationLabel,
     sessions,
   };
 }

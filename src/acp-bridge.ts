@@ -1,10 +1,14 @@
 import type { Host, HostProcess, McpServer } from "@buzz/author";
 import { DISPOSED_RUNTIME_ERROR, isRecord, nonEmptyString } from "./utils.ts";
 
+/** Bounds startup and session lifecycle RPCs (`initialize`, `session/new`, `session/resume`, `session/load`, `session/set_config_option`) to tolerate slow cold starts or token refreshes without hanging indefinitely; does not apply to `session/prompt`. */
 export const LIFECYCLE_RPC_TIMEOUT_MS = 60_000;
+/** Best-effort grace window for local `session/close` cleanup during turn/probe teardown so shutdown never stalls. */
 export const SESSION_CLOSE_TIMEOUT_MS = 5_000;
+/** Grace period after sending `session/cancel` before force-rejecting an in-flight `session/prompt`, ensuring user Stop settles promptly even if `agy` is wedged. */
 export const CANCEL_GRACE_TIMEOUT_MS = 5_000;
-export const IDLE_FRONT_PROCESS_TIMEOUT_MS = 5 * 60_000;
+/** Idle eviction delay for `AcpBridgePool` when `activeTurns === 0`; keeps a warm `agy acp` process across back-and-forth turns while freeing RAM and Buzz's 64-process cap when unused (never interrupts active turns or loses persisted sessions). */
+export const IDLE_FRONT_PROCESS_TIMEOUT_MS = 15 * 60_000;
 export const STDERR_RING_BUFFER_LIMIT = 4_000;
 const MAX_STDOUT_LINE_BUFFER_BYTES = 4 * 1024 * 1024;
 
@@ -142,6 +146,26 @@ export function isMetaRejectionError(error: unknown): boolean {
   return /_meta|systemPrompt|system\s*prompt|invalid params|unsupported/i.test(error.message);
 }
 
+const miseAvailabilityCache = new WeakMap<Host, Promise<boolean>>();
+
+/**
+ * Checks once per `Host` whether `mise` is available via `mise-version`.
+ * Cached per host instance so subsequent turns do not re-run the check.
+ */
+export function detectMise(host: Host): Promise<boolean> {
+  if (typeof host.runCommand !== "function") {
+    return Promise.resolve(false);
+  }
+  const existing = miseAvailabilityCache.get(host);
+  if (existing) return existing;
+  const probe = host
+    .runCommand("mise-version")
+    .then((output) => typeof output === "string" && output.trim().length > 0)
+    .catch(() => false);
+  miseAvailabilityCache.set(host, probe);
+  return probe;
+}
+
 export class AcpClient {
   private readonly proc: HostProcess;
   private lineBuffer = "";
@@ -169,6 +193,8 @@ export class AcpClient {
       sandbox: boolean;
       includeDefaultCustomizations?: boolean;
       cwd?: string;
+      additionalDirs?: readonly string[];
+      useMise?: boolean;
     }>,
   ): Promise<AcpClient> {
     if (typeof host.spawn !== "function") {
@@ -188,26 +214,46 @@ export class AcpClient {
     if (options.includeDefaultCustomizations === false) {
       args.push("--include-default-customizations=false");
     }
+    if (options.additionalDirs) {
+      const seenDirs = new Set<string>();
+      for (const rawDir of options.additionalDirs) {
+        const dir = rawDir.trim();
+        if (!dir || dir === options.cwd || seenDirs.has(dir)) continue;
+        seenDirs.add(dir);
+        args.push("--add-dir", dir);
+      }
+    }
 
-    const proc = await host.spawn("agy", {
+    const spawnOptions = {
       args,
       ...(options.cwd ? { cwd: options.cwd } : {}),
       env: STRIPPED_BUZZ_ENV,
-      onStdout: (chunk) => {
+      onStdout: (chunk: string) => {
         if (clientRef) {
           clientRef.handleStdout(chunk);
         } else {
           earlyStdout.push(chunk);
         }
       },
-      onStderr: (chunk) => {
+      onStderr: (chunk: string) => {
         if (clientRef) {
           clientRef.handleStderr(chunk);
         } else {
           earlyStderr.push(chunk);
         }
       },
-    });
+    };
+
+    let proc: HostProcess;
+    if (options.useMise !== false && (await detectMise(host))) {
+      try {
+        proc = await host.spawn("agy-mise", spawnOptions);
+      } catch {
+        proc = await host.spawn("agy", spawnOptions);
+      }
+    } else {
+      proc = await host.spawn("agy", spawnOptions);
+    }
 
     const client = new AcpClient(proc);
     clientRef = client;
@@ -688,11 +734,16 @@ export class AcpClient {
   }
 }
 
+const MAX_IDLE_WARM_PROCESSES_PER_AGENT = 4;
+
 type ManagedFrontProcess = {
   poolKey: string;
   agentKey: string;
   sandbox: boolean;
   includeDefaultCustomizations: boolean;
+  homeWorkspace?: string;
+  additionalDirsKey: string;
+  createdAt: number;
   ready: Promise<AcpClient>;
   client?: AcpClient;
   activeTurns: number;
@@ -706,13 +757,41 @@ export type FrontProcessLease = Readonly<{
   release(): void;
 }>;
 
+export type AcpBridgeAcquireOptions = Readonly<{
+  homeWorkspace?: string;
+  additionalDirs?: readonly string[];
+}>;
+
+function normalizeAdditionalDirs(
+  dirs: readonly string[] | undefined,
+  cwd?: string,
+): readonly string[] {
+  if (!dirs || dirs.length === 0) return [];
+  const unique = new Set<string>();
+  for (const raw of dirs) {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === cwd) continue;
+    unique.add(trimmed);
+  }
+  return Array.from(unique).sort();
+}
+
 function poolKeyFor(
   agentKey: string,
   sandbox: boolean,
   includeDefaultCustomizations: boolean,
   cwd?: string,
+  homeWorkspace?: string,
+  additionalDirs: readonly string[] = [],
 ): string {
-  return `${agentKey}:${sandbox ? "sandbox" : "full"}:${includeDefaultCustomizations ? "default-cust" : "workspace-only"}:${cwd ?? ""}`;
+  return JSON.stringify([
+    agentKey,
+    sandbox ? "sandbox" : "full",
+    includeDefaultCustomizations ? "default-cust" : "workspace-only",
+    cwd ?? "",
+    homeWorkspace ?? "",
+    additionalDirs,
+  ]);
 }
 
 export class AcpBridgePool {
@@ -732,15 +811,31 @@ export class AcpBridgePool {
     sandbox: boolean,
     cwd?: string,
     includeDefaultCustomizations = true,
+    options?: AcpBridgeAcquireOptions,
   ): Promise<FrontProcessLease> {
     if (this.disposed) {
       throw new Error(DISPOSED_RUNTIME_ERROR);
     }
 
-    const poolKey = poolKeyFor(agentKey, sandbox, includeDefaultCustomizations, cwd);
-    // Drain or kill any older front process for this agent with a different runtime config or workspace.
+    const homeWorkspace = options?.homeWorkspace ?? cwd;
+    const normalizedDirs = normalizeAdditionalDirs(options?.additionalDirs, cwd);
+    const additionalDirsKey = JSON.stringify(normalizedDirs);
+    const poolKey = poolKeyFor(
+      agentKey,
+      sandbox,
+      includeDefaultCustomizations,
+      cwd,
+      homeWorkspace,
+      normalizedDirs,
+    );
+    // Drain or kill any older front process for this agent when security/customization policy or home workspace changes,
+    // while allowing multiple conversation worktrees/folders for the same agent to stay warm side by side.
     const superseded = Array.from(this.entries.values()).filter(
-      (existing) => existing.agentKey === agentKey && existing.poolKey !== poolKey,
+      (existing) =>
+        existing.agentKey === agentKey &&
+        (existing.sandbox !== sandbox ||
+          existing.includeDefaultCustomizations !== includeDefaultCustomizations ||
+          existing.homeWorkspace !== homeWorkspace),
     );
     if (superseded.length > 0) {
       await Promise.all(superseded.map((existing) => this.drainOrKillEntry(existing)));
@@ -769,11 +864,35 @@ export class AcpBridgePool {
     }
 
     if (!entry) {
+      const idleForAgent = Array.from(this.entries.values())
+        .filter(
+          (existing) =>
+            existing.agentKey === agentKey &&
+            existing.poolKey !== poolKey &&
+            !existing.disposed &&
+            !existing.draining &&
+            existing.activeTurns === 0,
+        )
+        .sort((a, b) => a.createdAt - b.createdAt);
+      const excessCount = idleForAgent.length - (MAX_IDLE_WARM_PROCESSES_PER_AGENT - 1);
+      if (excessCount > 0) {
+        await Promise.all(
+          idleForAgent.slice(0, excessCount).map((stale) => this.forceKillEntry(stale)),
+        );
+      }
+
+      if (this.disposed) {
+        throw new Error(DISPOSED_RUNTIME_ERROR);
+      }
+
       const created: ManagedFrontProcess = {
         poolKey,
         agentKey,
         sandbox,
         includeDefaultCustomizations,
+        homeWorkspace,
+        additionalDirsKey,
+        createdAt: Date.now(),
         ready: Promise.resolve(undefined as unknown as AcpClient),
         activeTurns: 0,
         draining: false,
@@ -785,6 +904,8 @@ export class AcpBridgePool {
           sandbox,
           includeDefaultCustomizations,
           cwd,
+          ...(normalizedDirs.length > 0 ? { additionalDirs: normalizedDirs } : {}),
+          useMise: true,
         });
         try {
           await client.initialize();

@@ -841,4 +841,231 @@ describe("Session controls (Stop, New, Compact) & ephemeral runOnce Turns", () =
       }
     }
   });
+
+  it("runOnce ignores TimeoutError aborts on delivery.signal when turn.signal stays open, and still cancels on turn.signal abort", async () => {
+    const plugin = await loadPlugin();
+
+    {
+      let resolvePrompt!: (v: { stopReason: string }) => void;
+      let promptStarted!: () => void;
+      const promptStartedPromise = new Promise<void>((resolve) => {
+        promptStarted = resolve;
+      });
+
+      const harness = createFakeBuzzContext({
+        onSpawn: () => ({
+          handlers: {
+            "session/prompt": async () => {
+              promptStarted();
+              return await new Promise<{ stopReason: string }>((resolve) => {
+                resolvePrompt = resolve;
+              });
+            },
+          },
+          notificationHandlers: {
+            "session/cancel": () => {
+              resolvePrompt({ stopReason: "cancelled" });
+            },
+          },
+        }),
+      });
+
+      try {
+        await plugin.apply(harness.ctx);
+        const agentType = harness.getRegisteredType<AntigravityConfig>("antigravity");
+        const cfg = agentType.defaults().config;
+        const deliveryAbort = new AbortController();
+        const turnAbort = new AbortController();
+        const tracked = createFakeDelivery(cfg, { signal: deliveryAbort.signal });
+        const { turn } = createFakeStandaloneTurn(cfg, "Standalone work", {
+          delivery: tracked.delivery,
+          signal: turnAbort.signal,
+        });
+
+        const resultPromise = agentType.runOnce!(turn);
+        await promptStartedPromise;
+
+        deliveryAbort.abort(new DOMException("The operation timed out.", "TimeoutError"));
+        await new Promise((r) => setTimeout(r, 15));
+
+        const peer = harness.spawns[0].peer;
+        assert.equal(
+          peer.notifications.filter((n) => n.method === "session/cancel").length,
+          0,
+          "TimeoutError on delivery.signal must not cancel runOnce",
+        );
+
+        resolvePrompt({ stopReason: "end_turn" });
+        assert.deepEqual(await resultPromise, { ok: true });
+      } finally {
+        await harness.dispose();
+      }
+    }
+
+    {
+      let resolvePrompt!: (v: { stopReason: string }) => void;
+      let promptStarted!: () => void;
+      const promptStartedPromise = new Promise<void>((resolve) => {
+        promptStarted = resolve;
+      });
+
+      const harness = createFakeBuzzContext({
+        onSpawn: () => ({
+          handlers: {
+            "session/prompt": async () => {
+              promptStarted();
+              return await new Promise<{ stopReason: string }>((resolve) => {
+                resolvePrompt = resolve;
+              });
+            },
+          },
+          notificationHandlers: {
+            "session/cancel": () => {
+              resolvePrompt({ stopReason: "cancelled" });
+            },
+          },
+        }),
+      });
+
+      try {
+        await plugin.apply(harness.ctx);
+        const agentType = harness.getRegisteredType<AntigravityConfig>("antigravity");
+        const cfg = agentType.defaults().config;
+        const deliveryAbort = new AbortController();
+        const turnAbort = new AbortController();
+        const tracked = createFakeDelivery(cfg, { signal: deliveryAbort.signal });
+        const { turn } = createFakeStandaloneTurn(cfg, "Standalone turn cancel", {
+          delivery: tracked.delivery,
+          signal: turnAbort.signal,
+        });
+
+        const resultPromise = agentType.runOnce!(turn);
+        await promptStartedPromise;
+
+        turnAbort.abort();
+        assert.deepEqual(await resultPromise, { ok: true });
+
+        const peer = harness.spawns[0].peer;
+        assert.ok(
+          peer.notifications.some((n) => n.method === "session/cancel"),
+          "aborting turn.signal must still send session/cancel",
+        );
+      } finally {
+        await harness.dispose();
+      }
+    }
+  });
+
+  it("compacts with sticky binding model/effort, provider defaults, route:* stripping, and assigned conversationFolder, and supports Delivery.route + contextTokens in runOnce", async () => {
+    const plugin = await loadPlugin();
+    const prompts: string[] = [];
+
+    const harness = createFakeBuzzContext({
+      homeDir: "/Users/alice",
+      existingDirs: ["/Users/alice/.buzz", "/work/compact-repo"],
+      initialStorage: {
+        "com.iloveitaly.antigravity.provider-defaults.v1": JSON.stringify({
+          version: 1,
+          model: "gemini-4-neon",
+          effort: "medium",
+        }),
+        [`${SESSIONS_PREFIX}agent-compact-1`]: JSON.stringify({
+          "chan-compact/root-c1": {
+            sessionId: "sess-compact-sticky",
+            workspace: "/work/compact-repo",
+            cursor: "cur-1",
+            updatedAt: 1000,
+            channelId: "chan-compact",
+            root: "root-c1",
+            model: "gemini-3.8-flash",
+            effort: "low",
+          },
+        }),
+      },
+      onSpawn: () => ({
+        knownSessions: ["sess-compact-sticky"],
+        handlers: {
+          "session/prompt": async (params, _req, peer) => {
+            const sessionId = String(params.sessionId);
+            const blocks = params.prompt as Array<{ type: string; text?: string }>;
+            prompts.push(blocks.map((b) => b.text ?? "").join(""));
+            if (blocks.some((b) => (b.text ?? "").includes("Standalone"))) {
+              peer.emitSessionUpdate(sessionId, {
+                sessionUpdate: "usage_update",
+                used: 9_800,
+                size: 200_000,
+              });
+            }
+            return { stopReason: "end_turn" };
+          },
+        },
+      }),
+    });
+
+    try {
+      await plugin.apply(harness.ctx);
+      const agentType = harness.getRegisteredType<AntigravityConfig>("antigravity");
+
+      await harness.ctx.agents.assignConversationFolder!(
+        "agent-compact-1",
+        { channelId: "chan-compact", root: "root-c1" },
+        "/work/compact-repo",
+      );
+
+      const agent = createFakeAgent(
+        {
+          ...agentType.defaults().config,
+          model: "route:balanced",
+          effort: "",
+          workspace: "~/.buzz",
+        },
+        { key: "agent-compact-1" },
+      );
+
+      await agentType.sessionControls!.run(
+        agent,
+        { channelId: "chan-compact", root: "root-c1" },
+        "compact",
+      );
+
+      assert.equal(harness.spawns[0].options.cwd, "/work/compact-repo");
+      assert.deepEqual(harness.spawns[0].options.args, [
+        "--add-dir",
+        "/Users/alice/.buzz",
+      ]);
+      const compactConfigCalls = harness.spawns[0].peer.requests
+        .filter((r) => r.method === "session/set_config_option")
+        .map((r) => [r.params?.configId, r.params?.value]);
+      assert.deepEqual(compactConfigCalls, [
+        ["mode", "auto"],
+        ["model", "gemini-3.8-flash"],
+        ["thought_level", "low"],
+      ]);
+      assert.equal(prompts[0], "/compact");
+
+      const cfgRoute = { ...agentType.defaults().config, model: "route:balanced" };
+      const routedTracker = createFakeDelivery(cfgRoute, {
+        route: async () => ({ model: "gemini-3.8-flash", effort: "medium" }),
+      });
+      const { turn } = createFakeStandaloneTurn(cfgRoute, "Standalone route test", {
+        delivery: routedTracker.delivery,
+      });
+      assert.deepEqual(await agentType.runOnce!(turn), { ok: true });
+
+      const standalonePeer = harness.spawns[harness.spawns.length - 1].peer;
+      const standaloneConfigCalls = standalonePeer.requests
+        .filter((r) => r.method === "session/set_config_option")
+        .map((r) => [r.params?.configId, r.params?.value]);
+      assert.deepEqual(standaloneConfigCalls, [
+        ["mode", "auto"],
+        ["model", "gemini-3.8-flash"],
+        ["thought_level", "medium"],
+      ]);
+
+      const lastToolsOpts = harness.toolsOptionsCalls[harness.toolsOptionsCalls.length - 1];
+      assert.equal(lastToolsOpts?.contextTokens?.(), 9_800);
+    } finally {
+      await harness.dispose();
+    }
+  });
 });

@@ -20,7 +20,15 @@ describe("Antigravity Harness registration via apply(ctx)", () => {
     assert.equal(agentType.title, "Antigravity");
     assert.equal(agentType.resumes, true);
     assert.equal(agentType.supportsGuardedWake, true);
-    assert.equal(agentType.timeoutMs, 120_000);
+    assert.equal(agentType.invocationRouting, true);
+    assert.equal(agentType.conversationFolders, true);
+    assert.equal(agentType.conversationSections, true);
+    assert.equal(agentType.notes, true);
+    assert.equal(agentType.tabs?.[0]?.role, "settings");
+    assert.equal(agentType.tabs?.[0]?.splitSettings, true);
+    assert.equal(agentType.tabs?.[0]?.reconcilesConfig, true);
+    assert.equal(typeof agentType.sessions?.ready, "function");
+    assert.equal(agentType.timeoutMs, 30 * 60_000);
     assert.deepEqual(agentType.skillFolders, [
       "~/.gemini/config/skills",
       "~/.agents/skills",

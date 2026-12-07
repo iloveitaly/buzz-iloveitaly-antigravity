@@ -1,4 +1,4 @@
-import type { Context, Host } from "@buzz/author";
+import type { AgentKey, Context, Host, SessionPlace } from "@buzz/author";
 
 export const DISPOSED_RUNTIME_ERROR =
   "Antigravity Buzz plugin runtime has been disposed.";
@@ -48,6 +48,41 @@ export async function resolveWorkspaceDir(
   return await host.resolveDirectory(workspace, { create });
 }
 
+export type ResolvedConversationWorkspaces = Readonly<{
+  cwd: string;
+  agentWorkspace: string;
+  hasConversationFolder: boolean;
+}>;
+
+export async function resolveConversationWorkspaces(
+  ctx: Context,
+  agentKey: AgentKey,
+  place: SessionPlace | undefined,
+  configuredWorkspace: string,
+): Promise<ResolvedConversationWorkspaces> {
+  const agentWorkspace = await resolveWorkspaceDir(ctx.host, configuredWorkspace, {
+    create: true,
+  });
+  const assignedFolder =
+    place && typeof ctx.agents.conversationFolder === "function"
+      ? ctx.agents.conversationFolder(agentKey, place)
+      : undefined;
+  const trimmedFolder = assignedFolder?.trim();
+  if (!trimmedFolder) {
+    return {
+      cwd: agentWorkspace,
+      agentWorkspace,
+      hasConversationFolder: false,
+    };
+  }
+  const cwd = await resolveWorkspaceDir(ctx.host, trimmedFolder, { create: false });
+  return {
+    cwd,
+    agentWorkspace,
+    hasConversationFolder: true,
+  };
+}
+
 export function slotKeyFor(agentKey: string, conversationKey: string): string {
   return `${agentKey}\0${conversationKey}`;
 }
@@ -80,5 +115,16 @@ export function isDesktopUnavailableError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
   return /desktop only|requires.*desktop|not available in browser|tauri.*unavailable|host.*unavailable/i.test(
     message,
+  );
+}
+
+export function isTimeoutAbort(signal: AbortSignal): boolean {
+  if (!signal.aborted) return false;
+  const reason = signal.reason;
+  return (
+    typeof reason === "object" &&
+    reason !== null &&
+    "name" in reason &&
+    (reason as { name?: unknown }).name === "TimeoutError"
   );
 }

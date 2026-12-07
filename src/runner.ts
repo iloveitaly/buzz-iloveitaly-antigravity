@@ -24,12 +24,22 @@ import {
   type ConversationBindingStore,
 } from "./bindings.ts";
 import {
+  launchModelForConfig,
   normalizeConfig,
   PROTECTION_UNAVAILABLE,
+  resolveTurnModelAndEffort,
   type AntigravityConfig,
 } from "./config.ts";
-import { startBuzzMcpSession, type BuzzMcpSession } from "./mcp-wrapper.ts";
-import { buildSystemPrompt } from "./prompt.ts";
+import {
+  startBuzzMcpSession,
+  type BuzzMcpSession,
+  type McpToolCallEvent,
+} from "./mcp-wrapper.ts";
+import {
+  buildSystemPrompt,
+  formatSteerPromptText,
+  withReferencedSkills,
+} from "./prompt.ts";
 import type { AntigravityProviderDefaults } from "./provider.ts";
 import { createSessionControls } from "./session-controls.ts";
 import { executeStandaloneTurn } from "./standalone.ts";
@@ -37,7 +47,8 @@ import type { TranscriptStore } from "./transcript.tsx";
 import {
   DESKTOP_HOST_UNAVAILABLE,
   isDesktopHost,
-  resolveWorkspaceDir,
+  isTimeoutAbort,
+  resolveConversationWorkspaces,
   slotKeyFor,
 } from "./utils.ts";
 
@@ -63,6 +74,7 @@ export type HarnessRunner = Readonly<{
   ): Promise<void>;
   retire(agentKey: string): Promise<void>;
   dispose(): Promise<void>;
+  getConversationLabel(agentKey: string, conversationKey: string): string | undefined;
   readonly sessions: AgentSessions;
   readonly sessionControls: SessionControls<AntigravityConfig>;
   readonly bindings: ConversationBindingStore;
@@ -110,8 +122,10 @@ type ActiveConversationTurn = {
   readonly sandbox: boolean;
   readonly includeDefaultCustomizations: boolean;
   readonly minimalPrompt: boolean;
-  readonly model: string;
-  readonly effort: string;
+  model: string;
+  effort: string;
+  stickyModel: string;
+  stickyEffort: string;
   phase: "starting" | "running" | "closing";
   readonly readyForSteer: Promise<void>;
   resolveReadyForSteer: () => void;
@@ -129,6 +143,10 @@ interface TurnSpec {
   readonly config: AntigravityConfig;
   readonly conversation: HarnessConversation;
   readonly cwd: string;
+  readonly agentWorkspace: string;
+  readonly hasConversationFolder: boolean;
+  readonly stickyModel: string;
+  readonly stickyEffort: string;
   readonly desiredModel: string;
   readonly desiredEffort: string;
   readonly runtimeConfigGeneration: number;
@@ -235,6 +253,7 @@ export function createHarnessRunner(
     ctx,
     bridgePool,
     bindings,
+    getProviderDefaults,
     isDisposed: () => disposed,
     isSlotActive: (slotKey) => {
       const slot = slots.get(slotKey);
@@ -267,7 +286,8 @@ export function createHarnessRunner(
       if (
         queued.cancelled ||
         disposed ||
-        queued.spec.delivery.signal.aborted ||
+        (queued.spec.delivery.signal.aborted &&
+          !isTimeoutAbort(queued.spec.delivery.signal)) ||
         isRuntimeConfigStale(
           queued.spec.delivery.agent.key,
           queued.spec.runtimeConfigGeneration,
@@ -304,7 +324,18 @@ export function createHarnessRunner(
     req: StartTurnRequest,
   ): Promise<void> {
     const { spec, externalResolveDone, alreadyAcknowledged } = req;
-    const { delivery, config, conversation, cwd, desiredModel, desiredEffort } = spec;
+    const {
+      delivery,
+      config,
+      conversation,
+      cwd,
+      agentWorkspace,
+      hasConversationFolder,
+      stickyModel,
+      stickyEffort,
+    } = spec;
+    let effectiveDesiredModel = spec.desiredModel;
+    let effectiveDesiredEffort = spec.desiredEffort;
 
     let resolveReadyForSteer!: () => void;
     const readyForSteer = new Promise<void>((resolve) => {
@@ -328,8 +359,10 @@ export function createHarnessRunner(
       sandbox: config.sandbox,
       includeDefaultCustomizations: config.includeDefaultCustomizations,
       minimalPrompt: config.minimalPrompt,
-      model: desiredModel,
-      effort: desiredEffort,
+      model: effectiveDesiredModel,
+      effort: effectiveDesiredEffort,
+      stickyModel,
+      stickyEffort,
       phase: "starting",
       readyForSteer,
       resolveReadyForSteer,
@@ -342,6 +375,12 @@ export function createHarnessRunner(
     };
 
     slot.active = activeTurn;
+    bindings.markActive(delivery.agent.key, conversation.key, {
+      channelId: conversation.channel,
+      ...(conversation.root ? { root: conversation.root } : {}),
+      ...(conversation.where ? { where: conversation.where } : {}),
+      startedAt: Date.now(),
+    });
     sessionControlsRuntime.notify();
 
     let activePrompt: HarnessPrompt | undefined;
@@ -352,6 +391,10 @@ export function createHarnessRunner(
     let unsubscribePermissions: (() => void) | undefined;
     let cancelGraceTimer: ReturnType<typeof setTimeout> | undefined;
     let handedOff = false;
+    let mcpCallBuffer: McpToolCallEvent[] | undefined = [];
+    let forwardMcpCall = (ev: McpToolCallEvent): void => {
+      mcpCallBuffer?.push(ev);
+    };
 
     const activeCleanup: ActiveTurnCleanup = {
       agentKey: delivery.agent.key,
@@ -376,7 +419,8 @@ export function createHarnessRunner(
     const isPreHandoffAborted = (): boolean =>
       interruptRequested ||
       disposed ||
-      delivery.signal.aborted ||
+      (delivery.signal.aborted &&
+        !(alreadyAcknowledged && isTimeoutAbort(delivery.signal))) ||
       currentAgentRetireGeneration(delivery.agent.key) !== turnAgentRetireGeneration ||
       isRuntimeConfigStale(delivery.agent.key, spec.runtimeConfigGeneration);
 
@@ -417,6 +461,7 @@ export function createHarnessRunner(
     const releaseSlotOnAbortOrFailure = (): void => {
       activeTurn.phase = "closing";
       activeTurns.delete(activeCleanup);
+      bindings.markInactive(delivery.agent.key, conversation.key);
       if (slot.active === activeTurn) {
         slot.active = undefined;
       }
@@ -432,11 +477,36 @@ export function createHarnessRunner(
       const systemPrompt = await buildSystemPrompt(kit, delivery, {
         config,
         cwd,
+        workspace: agentWorkspace,
         conversation,
       });
 
       const existingBinding = await bindings.get(delivery.agent.key, conversation.key);
       const canResume = existingBinding !== undefined && existingBinding.workspace === cwd;
+      let latestContextTokens: number | undefined = canResume
+        ? existingBinding?.contextTokens
+        : undefined;
+
+      if (!delivery.model?.trim() && typeof delivery.route === "function") {
+        const routePick = await delivery.route();
+        if (routePick) {
+          const rerouted = resolveTurnModelAndEffort({
+            deliveryModel: delivery.model?.trim() || "",
+            deliveryEffort: delivery.effort?.trim() || "",
+            routedModel: routePick.model,
+            routedEffort: routePick.effort,
+            inheritedStickyModel: stickyModel,
+            inheritedStickyEffort: stickyEffort,
+            configModel: launchModelForConfig(config.model),
+            configEffort: config.effort.trim(),
+            providerDefaults: getProviderDefaults?.(),
+          });
+          effectiveDesiredModel = rerouted.desiredModel;
+          effectiveDesiredEffort = rerouted.desiredEffort;
+          activeTurn.model = effectiveDesiredModel;
+          activeTurn.effort = effectiveDesiredEffort;
+        }
+      }
 
       activePrompt = await kit.turnPrompt(
         delivery,
@@ -470,6 +540,8 @@ export function createHarnessRunner(
 
       mcpSession = await startBuzzMcpSession(ctx, delivery.agent, cwd, conversation, {
         sandbox: config.sandbox,
+        contextTokens: () => latestContextTokens,
+        onToolCall: (ev) => forwardMcpCall(ev),
       });
       const { tracker: mcpTracker, mcpServers } = mcpSession;
 
@@ -502,6 +574,9 @@ export function createHarnessRunner(
         config.sandbox,
         cwd,
         config.includeDefaultCustomizations,
+        hasConversationFolder && agentWorkspace !== cwd
+          ? { homeWorkspace: agentWorkspace, additionalDirs: [agentWorkspace] }
+          : undefined,
       );
       const client = lease.client;
 
@@ -542,8 +617,8 @@ export function createHarnessRunner(
       sessionId = sessionResult.sessionId;
 
       await applySessionConfigOptions(client, sessionId, sessionResult, {
-        model: desiredModel,
-        effort: desiredEffort,
+        model: effectiveDesiredModel,
+        effort: effectiveDesiredEffort,
       });
 
       if (isPreHandoffAborted() || !delivery.current()) {
@@ -571,30 +646,66 @@ export function createHarnessRunner(
       }
 
       const prompt = activePrompt!;
+      const initialPromptText = withReferencedSkills(prompt.text, delivery);
       let currentDelivery = delivery;
       let currentConversation = conversation;
       let latestCursor = prompt.cursor;
       let hasMentionTrigger = delivery.trigger.type === "mention";
 
       const activity = createTurnActivityTracker({
-        onStep: (tool, target) => currentDelivery.step?.(tool, target),
+        onStep: (tool, target, origin) => currentDelivery.step?.(tool, target, origin),
         onNamed: (title) => currentDelivery.named?.(title),
       });
       const turnTranscript = transcriptStore?.beginTurn({
         agentKey: delivery.agent.key,
         channelId: conversation.channel,
         threadRootId: conversation.root ?? null,
+        ...(conversation.where ? { where: conversation.where } : {}),
         source: delivery.trigger.type,
         triggeringEventIds: extractTriggeringEventIds(delivery),
         sessionId,
         newSession: !resumedSession,
-        config: formatTurnConfigSummary(config, desiredModel, desiredEffort),
+        config: formatTurnConfigSummary(
+          config,
+          effectiveDesiredModel,
+          effectiveDesiredEffort,
+        ),
         systemPrompt,
-        promptText: prompt.text,
+        promptText: initialPromptText,
         authorPubkey:
           delivery.trigger.type === "mention" ? delivery.trigger.event.pubkey : undefined,
       });
+      if (turnTranscript) {
+        if (mcpCallBuffer && mcpCallBuffer.length > 0) {
+          for (const buffered of mcpCallBuffer) {
+            turnTranscript.recordMcpToolResult(buffered);
+          }
+        }
+        mcpCallBuffer = undefined;
+        forwardMcpCall = (ev) => turnTranscript.recordMcpToolResult(ev);
+      } else {
+        mcpCallBuffer = undefined;
+        forwardMcpCall = () => {};
+      }
+      let actionCorrelated = true;
+      const reportedActionIds = new Set<string>();
       unsubscribeUpdates = client.subscribeSession(sessionId, (update) => {
+        if (
+          update.sessionUpdate === "usage_update" &&
+          typeof update.used === "number" &&
+          Number.isFinite(update.used) &&
+          update.used >= 0
+        ) {
+          latestContextTokens = update.used;
+        }
+        if (actionCorrelated && update.sessionUpdate === "tool_call") {
+          const callId =
+            typeof update.toolCallId === "string" ? update.toolCallId.trim() : "";
+          if (callId && !reportedActionIds.has(callId)) {
+            reportedActionIds.add(callId);
+            currentDelivery.action?.(callId);
+          }
+        }
         activity.handleUpdate(update);
         turnTranscript?.handleUpdate(update);
       });
@@ -604,8 +715,8 @@ export function createHarnessRunner(
 
       const effectivePromptText =
         !systemPromptAppliedViaMeta && systemPrompt
-          ? `<system>\n${systemPrompt}\n</system>\n\n${prompt.text}`
-          : prompt.text;
+          ? `<system>\n${systemPrompt}\n</system>\n\n${initialPromptText}`
+          : initialPromptText;
 
       let stopped = false;
       let cancelRequested = false;
@@ -637,6 +748,7 @@ export function createHarnessRunner(
       const attachAbort = (targetDelivery: Delivery<AntigravityConfig>): void => {
         detachCurrentAbort?.();
         const onAbort = () => {
+          if (isTimeoutAbort(targetDelivery.signal)) return;
           void sendCancel();
         };
         targetDelivery.signal.addEventListener("abort", onAbort, { once: true });
@@ -670,6 +782,7 @@ export function createHarnessRunner(
       const trackPrompt = (rpcPromise: Promise<AcpPromptResult>): void => {
         const seq = ++latestPromptSeq;
         latestPromptCancelled = false;
+        promptError = undefined;
         const tracked = rpcPromise
           .then(
             (result) => {
@@ -678,10 +791,11 @@ export function createHarnessRunner(
               }
               if (seq === latestPromptSeq) {
                 latestPromptCancelled = result?.stopReason === "cancelled";
+                promptError = undefined;
               }
             },
             (err) => {
-              if (promptError === undefined) {
+              if (seq === latestPromptSeq) {
                 promptError = err;
               }
             },
@@ -721,12 +835,27 @@ export function createHarnessRunner(
           currentDelivery = steerDelivery;
           currentConversation = steerConversation;
           latestCursor = steerPrompt.cursor;
+          const steerModel = steerDelivery.model?.trim() || "";
+          const steerEffort = steerDelivery.effort?.trim() || "";
+          if (steerModel) {
+            if (steerModel !== activeTurn.stickyModel && !steerEffort) {
+              activeTurn.stickyEffort = "";
+            }
+            activeTurn.stickyModel = steerModel;
+          }
+          if (steerEffort) {
+            activeTurn.stickyEffort = steerEffort;
+          }
           if (steerDelivery.trigger.type === "mention") {
             hasMentionTrigger = true;
           }
 
+          const steerPromptText = formatSteerPromptText(
+            withReferencedSkills(steerPrompt.text, steerDelivery),
+          );
           turnTranscript?.recordSteer({
-            text: steerPrompt.text,
+            text: steerPromptText,
+            triggeringEventIds: extractTriggeringEventIds(steerDelivery),
             authorPubkey:
               steerDelivery.trigger.type === "mention"
                 ? steerDelivery.trigger.event.pubkey
@@ -741,10 +870,11 @@ export function createHarnessRunner(
           });
           steerDelivery.workingUntil(steerDone);
 
+          actionCorrelated = false;
           mcpTracker.reset();
           activity.resetAssistantText();
           steerDelivery.accepted?.();
-          trackPrompt(client.sessionPrompt(currentSessionId, steerPrompt.text));
+          trackPrompt(client.sessionPrompt(currentSessionId, steerPromptText));
           return "steered";
         };
         const next = steerChain.then(runSteer, runSteer);
@@ -758,11 +888,6 @@ export function createHarnessRunner(
       handedOff = true;
       activeTurn.phase = "running";
       delivery.accepted?.();
-      bindings.markActive(delivery.agent.key, conversation.key, {
-        channelId: conversation.channel,
-        ...(conversation.root ? { root: conversation.root } : {}),
-        startedAt: Date.now(),
-      });
       activeTurn.resolveReadyForSteer();
 
       trackPrompt(client.sessionPrompt(currentSessionId, effectivePromptText));
@@ -770,6 +895,7 @@ export function createHarnessRunner(
       void (async () => {
         let outcome: TurnOutcome = { ok: true };
         let fallbackReplyPosted: string | undefined;
+        let fallbackReplyMessageId: string | undefined;
         try {
           while (inFlightPrompts.size > 0) {
             const snapshot = Array.from(inFlightPrompts);
@@ -792,8 +918,23 @@ export function createHarnessRunner(
             if (hasMentionTrigger && !mcpTracker.hasAnswered()) {
               const replyText = activity.getAssistantText().trim();
               if (replyText.length > 0) {
+                const agentProxy = new Proxy(currentDelivery.agent, {
+                  get(target, prop) {
+                    if (prop === "publish") {
+                      return async (...args: Parameters<typeof target.publish>) => {
+                        const ev = await target.publish(...args);
+                        if (ev && typeof ev.id === "string" && /^[0-9a-f]{64}$/.test(ev.id)) {
+                          fallbackReplyMessageId = ev.id;
+                        }
+                        return ev;
+                      };
+                    }
+                    const val = Reflect.get(target, prop, target);
+                    return typeof val === "function" ? val.bind(target) : val;
+                  },
+                });
                 await kit.reply(
-                  currentDelivery.agent,
+                  agentProxy,
                   currentConversation,
                   replyText,
                 );
@@ -815,6 +956,10 @@ export function createHarnessRunner(
               updatedAt: Date.now(),
               channelId: conversation.channel,
               ...(conversation.root ? { root: conversation.root } : {}),
+              ...(conversation.where ? { where: conversation.where } : {}),
+              ...(activeTurn.stickyModel ? { model: activeTurn.stickyModel } : {}),
+              ...(activeTurn.stickyEffort ? { effort: activeTurn.stickyEffort } : {}),
+              ...(latestContextTokens !== undefined ? { contextTokens: latestContextTokens } : {}),
             });
           }
         } catch (err) {
@@ -843,6 +988,7 @@ export function createHarnessRunner(
                 stopReason: lastStopReason,
                 error: outcome.error,
                 fallbackReplyPosted,
+                fallbackReplyMessageId,
               });
             } catch {
               // Best-effort transcript persistence on teardown.
@@ -895,26 +1041,22 @@ export function createHarnessRunner(
       throw new Error(DESKTOP_HOST_UNAVAILABLE);
     }
 
-    const cwd = await resolveWorkspaceDir(ctx.host, config.workspace, { create: true });
+    const { cwd, agentWorkspace, hasConversationFolder } =
+      await resolveConversationWorkspaces(
+        ctx,
+        delivery.agent.key,
+        {
+          channelId: conversation.channel,
+          ...(conversation.root ? { root: conversation.root } : {}),
+        },
+        config.workspace,
+      );
 
     const providerDefaults = getProviderDefaults?.();
-    const explicitModel = delivery.model?.trim() || config.model.trim();
-    const desiredModel = explicitModel || providerDefaults?.model.trim() || "";
-    const desiredEffort =
-      delivery.effort?.trim() ||
-      config.effort.trim() ||
-      (!explicitModel || explicitModel === providerDefaults?.model.trim()
-        ? providerDefaults?.effort.trim() || ""
-        : "");
-    const spec: TurnSpec = {
-      delivery,
-      config,
-      conversation,
-      cwd,
-      desiredModel,
-      desiredEffort,
-      runtimeConfigGeneration: currentRuntimeConfigGeneration(delivery.agent.key),
-    };
+    const deliveryModel = delivery.model?.trim() || "";
+    const deliveryEffort = delivery.effort?.trim() || "";
+    const configModel = launchModelForConfig(config.model);
+    const configEffort = configModel ? config.effort.trim() : "";
 
     const slotKey = slotKeyFor(delivery.agent.key, conversation.key);
 
@@ -929,17 +1071,73 @@ export function createHarnessRunner(
         return;
       }
 
+      let inheritedStickyModel = "";
+      let inheritedStickyEffort = "";
+      if (slot.queue.length > 0) {
+        const lastQueued = slot.queue[slot.queue.length - 1];
+        if (lastQueued.spec.cwd === cwd) {
+          inheritedStickyModel = lastQueued.spec.stickyModel;
+          inheritedStickyEffort = lastQueued.spec.stickyEffort;
+        }
+      } else if (slot.active) {
+        if (slot.active.cwd === cwd) {
+          inheritedStickyModel = slot.active.stickyModel;
+          inheritedStickyEffort = slot.active.stickyEffort;
+        }
+      } else {
+        const existing = await bindings.get(delivery.agent.key, conversation.key);
+        if (delivery.signal.aborted || !delivery.current()) {
+          delivery.ignored?.();
+          cleanupSlotIfEmpty(slot);
+          return;
+        }
+        if (slot.active || slot.queue.length > 0) {
+          continue;
+        }
+        if (existing && existing.workspace === cwd) {
+          inheritedStickyModel = existing.model?.trim() || "";
+          inheritedStickyEffort = existing.effort?.trim() || "";
+        }
+      }
+
+      const resolvedModels = resolveTurnModelAndEffort({
+        deliveryModel,
+        deliveryEffort,
+        inheritedStickyModel,
+        inheritedStickyEffort,
+        configModel,
+        configEffort,
+        providerDefaults,
+      });
+
+      const spec: TurnSpec = {
+        delivery,
+        config,
+        conversation,
+        cwd,
+        agentWorkspace,
+        hasConversationFolder,
+        stickyModel: resolvedModels.stickyModel,
+        stickyEffort: resolvedModels.stickyEffort,
+        desiredModel: resolvedModels.desiredModel,
+        desiredEffort: resolvedModels.desiredEffort,
+        runtimeConfigGeneration: currentRuntimeConfigGeneration(delivery.agent.key),
+      };
+
       const active = slot.active;
       if (!active && slot.queue.length === 0) {
         await startTurn(slot, { spec });
         return;
       }
 
+      const routeSteerMatches =
+        typeof delivery.route === "function" && !deliveryModel && !deliveryEffort;
       const canSteerActive =
         active !== undefined &&
         slot.queue.length === 0 &&
-        active.model === desiredModel &&
-        active.effort === desiredEffort &&
+        (routeSteerMatches ||
+          (active.model === resolvedModels.desiredModel &&
+            active.effort === resolvedModels.desiredEffort)) &&
         active.sandbox === config.sandbox &&
         active.includeDefaultCustomizations === config.includeDefaultCustomizations &&
         active.minimalPrompt === config.minimalPrompt &&
@@ -984,6 +1182,7 @@ export function createHarnessRunner(
       };
 
       const onAbort = () => {
+        if (isTimeoutAbort(delivery.signal)) return;
         void cancelQueued();
       };
       delivery.signal.addEventListener("abort", onAbort, { once: true });
@@ -1090,6 +1289,7 @@ export function createHarnessRunner(
     notifyRuntimeConfigSaved,
     retire,
     dispose,
+    getConversationLabel: bindings.getConversationLabel,
     sessions: bindings.sessions,
     sessionControls: sessionControlsRuntime.controls,
     bindings,

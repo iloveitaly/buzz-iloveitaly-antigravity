@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { AntigravityConfig } from "../src/config.ts";
+import { withReferencedSkills } from "../src/prompt.ts";
 import { FakeRpcError } from "./helpers/fake-acp-peer.ts";
 import {
   createFakeAgentHandle,
@@ -468,8 +469,13 @@ describe("End-to-end first Turn over ACP Bridge & Buzz MCP", () => {
       { tool: "thinking", target: undefined },
       { tool: "read_file", target: "index.ts" },
       { tool: "run_command", target: "pnpm test" },
-      { tool: "send", target: "Send greeting to Buzz" },
+      { tool: "send", target: "Send greeting to Buzz", origin: "buzz" },
       { tool: "writing reply", target: undefined },
+    ]);
+    assert.deepEqual(tracker.actions, [
+      { eventId: "tc-read" },
+      { eventId: "tc-cmd" },
+      { eventId: "tc-buzz" },
     ]);
     assert.deepEqual(tracker.namedTitles, ["Check Index Module"]);
 
@@ -743,7 +749,7 @@ describe("End-to-end first Turn over ACP Bridge & Buzz MCP", () => {
       assert.equal(harness.spawns.length, 1);
       assert.equal(harness.spawns[0].peer.killed, false);
 
-      t.mock.timers.tick(4 * 60_000);
+      t.mock.timers.tick(14 * 60_000);
       assert.equal(harness.spawns[0].peer.killed, false);
 
       const t2 = createFakeDelivery(agentType.defaults().config, { content: "Second" });
@@ -754,12 +760,12 @@ describe("End-to-end first Turn over ACP Bridge & Buzz MCP", () => {
       assert.equal(harness.mcpServers[0].closed, true);
       assert.equal(harness.mcpServers[1].closed, true);
 
-      t.mock.timers.tick(4 * 60_000);
+      t.mock.timers.tick(14 * 60_000);
       assert.equal(harness.spawns[0].peer.killed, false);
 
       t.mock.timers.tick(60_000);
       await Promise.resolve();
-      assert.equal(harness.spawns[0].peer.killed, true, "idle front process must shut down after 5 min");
+      assert.equal(harness.spawns[0].peer.killed, true, "idle front process must shut down after 15 min");
 
       let promptStarted!: () => void;
       const promptStartedPromise = new Promise<void>((r) => {
@@ -888,6 +894,332 @@ describe("End-to-end first Turn over ACP Bridge & Buzz MCP", () => {
       await longHarness.dispose();
     } finally {
       t.mock.timers.reset();
+    }
+  });
+
+  it("spawns agy-mise in target cwd and caches mise-version when mise exists", async () => {
+    const plugin = await loadPlugin();
+    const harness = createFakeBuzzContext({
+      homeDir: "/Users/alice",
+      commands: {
+        "mise-version": "2026.11.14 macos-arm64\n",
+      },
+      onSpawn: () => ({
+        handlers: {
+          "session/prompt": (params, _req, peer) => {
+            peer.emitSessionUpdate(String(params.sessionId), {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Mise run complete" },
+            });
+            return { stopReason: "end_turn" };
+          },
+        },
+      }),
+    });
+
+    try {
+      await plugin.apply(harness.ctx);
+      const agentType = harness.getRegisteredType<AntigravityConfig>("antigravity");
+
+      const first = createFakeDelivery(
+        {
+          ...agentType.defaults().config,
+          workspace: "~/projects/alpha",
+          sandbox: true,
+          includeDefaultCustomizations: false,
+        },
+        {
+          agent: createFakeAgentHandle({ key: "agent-mise-1", name: "Alpha" }),
+          channelId: "chan-mise-1",
+          eventId: "evt-mise-1",
+          content: "First turn",
+        },
+      );
+      await agentType.run!(first.delivery);
+      assert.deepEqual(await first.workingPromises[0], { ok: true });
+
+      assert.equal(harness.spawns.length, 1);
+      assert.equal(harness.spawns[0].id, "agy-mise");
+      assert.equal(harness.spawns[0].options.cwd, "/Users/alice/projects/alpha");
+      assert.deepEqual(harness.spawns[0].options.args, [
+        "--sandbox",
+        "--include-default-customizations=false",
+      ]);
+
+      const second = createFakeDelivery(
+        {
+          ...agentType.defaults().config,
+          workspace: "~/projects/beta",
+          sandbox: false,
+        },
+        {
+          agent: createFakeAgentHandle({ key: "agent-mise-2", name: "Beta" }),
+          channelId: "chan-mise-2",
+          eventId: "evt-mise-2",
+          content: "Second turn",
+        },
+      );
+      await agentType.run!(second.delivery);
+      assert.deepEqual(await second.workingPromises[0], { ok: true });
+
+      assert.equal(harness.spawns.length, 2);
+      assert.equal(harness.spawns[1].id, "agy-mise");
+      assert.equal(harness.spawns[1].options.cwd, "/Users/alice/projects/beta");
+      assert.equal(
+        harness.runCommandCalls.filter((c) => c.id === "mise-version").length,
+        1,
+        "mise-version probe must be cached per Host across spawns",
+      );
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  it("spawns agy directly in target cwd when mise-version is absent or throws", async () => {
+    const plugin = await loadPlugin();
+
+    for (const miseCmd of [
+      null,
+      async () => {
+        throw new Error("mise binary not found");
+      },
+    ]) {
+      const harness = createFakeBuzzContext({
+        homeDir: "/Users/alice",
+        commands: {
+          "mise-version": miseCmd,
+        },
+        onSpawn: () => ({
+          handlers: {
+            "session/prompt": (params, _req, peer) => {
+              peer.emitSessionUpdate(String(params.sessionId), {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "Direct run complete" },
+              });
+              return { stopReason: "end_turn" };
+            },
+          },
+        }),
+      });
+
+      try {
+        await plugin.apply(harness.ctx);
+        const agentType = harness.getRegisteredType<AntigravityConfig>("antigravity");
+        const tracked = createFakeDelivery(
+          { ...agentType.defaults().config, workspace: "~/projects/direct" },
+          { content: "Direct turn" },
+        );
+        await agentType.run!(tracked.delivery);
+        assert.deepEqual(await tracked.workingPromises[0], { ok: true });
+
+        assert.equal(harness.spawns.length, 1);
+        assert.equal(harness.spawns[0].id, "agy");
+        assert.equal(harness.spawns[0].options.cwd, "/Users/alice/projects/direct");
+      } finally {
+        await harness.dispose();
+      }
+    }
+  });
+
+  it("falls back to spawning agy directly if spawning agy-mise throws", async () => {
+    const plugin = await loadPlugin();
+    const spawnAttempts: string[] = [];
+
+    const harness = createFakeBuzzContext({
+      homeDir: "/Users/alice",
+      commands: {
+        "mise-version": "2026.11.14 macos-arm64\n",
+      },
+      onSpawn: (id) => {
+        spawnAttempts.push(id);
+        if (id === "agy-mise") {
+          throw new Error("failed to launch mise");
+        }
+        return {
+          handlers: {
+            "session/prompt": (params, _req, peer) => {
+              peer.emitSessionUpdate(String(params.sessionId), {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: "Fallback run complete" },
+              });
+              return { stopReason: "end_turn" };
+            },
+          },
+        };
+      },
+    });
+
+    try {
+      await plugin.apply(harness.ctx);
+      const agentType = harness.getRegisteredType<AntigravityConfig>("antigravity");
+      const tracked = createFakeDelivery(
+        { ...agentType.defaults().config, workspace: "~/projects/fallback" },
+        { content: "Fallback turn" },
+      );
+      await agentType.run!(tracked.delivery);
+      assert.deepEqual(await tracked.workingPromises[0], { ok: true });
+
+      assert.deepEqual(spawnAttempts, ["agy-mise", "agy"]);
+      assert.equal(harness.spawns.length, 1);
+      assert.equal(harness.spawns[0].id, "agy");
+      assert.equal(harness.spawns[0].options.cwd, "/Users/alice/projects/fallback");
+      assert.equal(harness.replies[0].text, "Fallback run complete");
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  it("tracks live usage_update contextTokens on Buzz MCP tools + saved bindings, renders owner /skill chips, and resolves Delivery.route", async () => {
+    const plugin = await loadPlugin();
+    let routeCalls = 0;
+    const promptsSent: string[] = [];
+
+    const harness = createFakeBuzzContext({
+      homeDir: "/Users/alice",
+      onSpawn: () => ({
+        handlers: {
+          "session/prompt": async (params, _req, peer) => {
+            const sessionId = String(params.sessionId);
+            const blocks = params.prompt as Array<{ type: string; text?: string }>;
+            promptsSent.push(blocks.map((b) => b.text ?? "").join(""));
+            peer.emitSessionUpdate(sessionId, {
+              sessionUpdate: "usage_update",
+              used: 14_250,
+              size: 200_000,
+            });
+            peer.emitSessionUpdate(sessionId, {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Routed answer" },
+            });
+            return { stopReason: "end_turn" };
+          },
+        },
+      }),
+    });
+
+    try {
+      await plugin.apply(harness.ctx);
+      const agentType = harness.getRegisteredType<AntigravityConfig>("antigravity");
+      const cfg: AntigravityConfig = {
+        ...agentType.defaults().config,
+        model: "route:balanced",
+        effort: "high",
+      };
+      const agentHandle = harness.ctx.agents.find("nonexistent")
+        ? createFakeDelivery(cfg).delivery.agent
+        : createFakeDelivery(cfg).delivery.agent;
+
+      const ownerTokenTag = JSON.stringify([
+        {
+          kind: "skill",
+          id: "~/.agents/skills/my-skill/SKILL.md",
+          label: "my-skill",
+          target: agentHandle.pubkey,
+        },
+        {
+          kind: "skill",
+          id: "~/.agents/skills/other-agent/SKILL.md",
+          label: "other-skill",
+          target: "z".repeat(64),
+        },
+      ]);
+
+      const tracked = createFakeDelivery(cfg, {
+        agent: agentHandle,
+        trigger: {
+          type: "mention",
+          event: {
+            id: "evt-skill-route-1",
+            pubkey: agentHandle.owner,
+            created_at: Math.floor(Date.now() / 1000),
+            kind: 1,
+            tags: [
+              ["e", "root-skill-1", "", "root"],
+              ["buzz-tokens-v1", ownerTokenTag],
+            ],
+            content: "Use $my-skill",
+            sig: "sig-skill",
+          },
+        },
+        route: async () => {
+          routeCalls += 1;
+          return { model: "gemini-3.8-flash", effort: "low" };
+        },
+      });
+
+      await agentType.run!(tracked.delivery);
+      assert.deepEqual(await tracked.workingPromises[0], { ok: true });
+
+      assert.equal(routeCalls, 1);
+      const toolsOpts = harness.toolsOptionsCalls[0];
+      assert.ok(toolsOpts?.contextTokens);
+      assert.equal(toolsOpts.contextTokens(), 14_250);
+
+      assert.ok(promptsSent[0].includes("<referenced-skills>"));
+      assert.ok(promptsSent[0].includes("my-skill/SKILL.md"));
+      assert.ok(!promptsSent[0].includes("other-agent/SKILL.md"));
+
+      const peer = harness.spawns[0].peer;
+      const setConfigCalls = peer.requests
+        .filter((r) => r.method === "session/set_config_option")
+        .map((r) => [r.params?.configId, r.params?.value]);
+      assert.deepEqual(setConfigCalls, [
+        ["mode", "auto"],
+        ["model", "gemini-3.8-flash"],
+        ["thought_level", "low"],
+      ]);
+
+      const stored = JSON.parse(
+        harness.storageData.get("com.iloveitaly.antigravity.sessions.v1:agent-1") ?? "{}",
+      ) as Record<string, { contextTokens?: number; model?: string }>;
+      assert.equal(stored["chan-1/root-skill-1"]?.contextTokens, 14_250);
+      assert.equal(stored["chan-1/root-skill-1"]?.model, undefined);
+
+      // Non-owner skill chips and malformed tags must be ignored by withReferencedSkills
+      const stranger = createFakeDelivery(
+        { ...agentType.defaults().config },
+        {
+          agent: agentHandle,
+          trigger: {
+            type: "mention",
+            event: {
+              id: "evt-skill-stranger",
+              pubkey: "stranger-pubkey",
+              created_at: Math.floor(Date.now() / 1000),
+              kind: 1,
+              tags: [["buzz-tokens-v1", ownerTokenTag]],
+              content: "Hello",
+              sig: "sig-s",
+            },
+          },
+        },
+      );
+      assert.equal(withReferencedSkills("Base prompt", stranger.delivery), "Base prompt");
+
+      const malformedOwner = createFakeDelivery(
+        { ...agentType.defaults().config },
+        {
+          agent: agentHandle,
+          trigger: {
+            type: "mention",
+            event: {
+              id: "evt-skill-bad-json",
+              pubkey: agentHandle.owner,
+              created_at: Math.floor(Date.now() / 1000),
+              kind: 1,
+              tags: [["buzz-tokens-v1", "{not-json"]],
+              content: "Hello",
+              sig: "sig-bad",
+            },
+          },
+        },
+      );
+      assert.equal(
+        withReferencedSkills("Base prompt", malformedOwner.delivery),
+        "Base prompt",
+      );
+    } finally {
+      await harness.dispose();
     }
   });
 });

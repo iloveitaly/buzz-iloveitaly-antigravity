@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import type { AntigravityConfig } from "../src/config.ts";
 import { FakeRpcError } from "./helpers/fake-acp-peer.ts";
 import {
+  createFakeAgent,
   createFakeAgentHandle,
   createFakeBuzzContext,
   createFakeDelivery,
@@ -14,6 +15,10 @@ type StoredBinding = {
   workspace: string;
   cursor: string;
   updatedAt: number;
+  channelId?: string;
+  root?: string;
+  model?: string;
+  effort?: string;
 };
 
 const STORAGE_PREFIX = "com.iloveitaly.antigravity.sessions.v1:";
@@ -1174,6 +1179,528 @@ describe("Persistent Conversation Bindings, Resume & Mid-Turn Steering", () => {
       assert.deepEqual(await d3.workingPromises[0], { ok: true });
       assert.equal(harness.replies.length, 1);
       assert.equal(harness.replies[0].text, "Fresh post-steer reply");
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  it("ignores TimeoutError delivery.signal aborts on active and queued turns while keeping interruptible Stop functional", async () => {
+    const plugin = await loadPlugin();
+    const promptResolvers: Array<(val: unknown) => void> = [];
+
+    const harness = createFakeBuzzContext({
+      homeDir: "/Users/alice",
+      onSpawn: () => ({
+        handlers: {
+          "session/prompt": () =>
+            new Promise((resolve) => {
+              promptResolvers.push(resolve);
+            }),
+        },
+        notificationHandlers: {
+          "session/cancel": () => {
+            promptResolvers.at(-1)?.({ stopReason: "cancelled" });
+          },
+        },
+      }),
+    });
+
+    try {
+      await plugin.apply(harness.ctx);
+      const agentType = harness.getRegisteredType<AntigravityConfig>("antigravity");
+      const baseCfg: AntigravityConfig = {
+        ...agentType.defaults().config,
+        workspace: "~/work",
+        scope: "thread",
+        model: "gemini-4-neon",
+        effort: "high",
+      };
+
+      const d1 = createFakeDelivery<AntigravityConfig>(baseCfg, {
+        channelId: "chan-timeout",
+        rootId: "root-timeout-1",
+        eventId: "e-to-1",
+        content: "Long active turn",
+      });
+      await agentType.run!(d1.delivery);
+      assert.equal(promptResolvers.length, 1);
+
+      const d2 = createFakeDelivery<AntigravityConfig>(baseCfg, {
+        channelId: "chan-timeout",
+        rootId: "root-timeout-1",
+        eventId: "e-to-2",
+        content: "Queued follow-up turn",
+        model: "gemini-3.8-flash",
+      });
+      await agentType.run!(d2.delivery);
+
+      d1.abortController.abort(new DOMException("The operation timed out.", "TimeoutError"));
+      d2.abortController.abort(new DOMException("The operation timed out.", "TimeoutError"));
+      await new Promise((r) => setTimeout(r, 15));
+
+      const peer = harness.spawns[0].peer;
+      assert.equal(
+        peer.notifications.filter((n) => n.method === "session/cancel").length,
+        0,
+        "TimeoutError on delivery.signal must not cancel active or queued turns",
+      );
+
+      promptResolvers[0]({ stopReason: "end_turn" });
+      assert.deepEqual(await d1.workingPromises[0], { ok: true });
+
+      const deadline = Date.now() + 2000;
+      while (promptResolvers.length < 2 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.equal(promptResolvers.length, 2, "queued turn must still run after delivery timeout");
+
+      promptResolvers[1]({ stopReason: "end_turn" });
+      assert.deepEqual(await d2.workingPromises[0], { ok: true });
+
+      const d3 = createFakeDelivery<AntigravityConfig>(baseCfg, {
+        channelId: "chan-timeout",
+        rootId: "root-timeout-2",
+        eventId: "e-to-3",
+        content: "Manually stopped turn",
+      });
+      await agentType.run!(d3.delivery);
+      assert.equal(promptResolvers.length, 3);
+      assert.ok(d3.interruptCallbacks.length > 0);
+      await d3.interruptCallbacks[d3.interruptCallbacks.length - 1]();
+      assert.deepEqual(await d3.workingPromises[0], { ok: true, stopped: true });
+      assert.ok(
+        peer.notifications.some((n) => n.method === "session/cancel"),
+        "explicit Stop via interruptible callback must still send session/cancel",
+      );
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  it("persists explicit model and thinking overrides per thread across cleared composer picks, mid-turn steering, and New session reset", async () => {
+    const plugin = await loadPlugin();
+    let holdNextPrompt = false;
+    const heldResolvers: Array<(val: unknown) => void> = [];
+
+    const harness = createFakeBuzzContext({
+      homeDir: "/Users/alice",
+      onSpawn: () => ({
+        handlers: {
+          "session/prompt": () => {
+            if (holdNextPrompt) {
+              return new Promise((resolve) => {
+                heldResolvers.push(resolve);
+              });
+            }
+            return { stopReason: "end_turn" };
+          },
+        },
+      }),
+    });
+
+    try {
+      await plugin.apply(harness.ctx);
+      const agentType = harness.getRegisteredType<AntigravityConfig>("antigravity");
+      const baseCfg: AntigravityConfig = {
+        ...agentType.defaults().config,
+        workspace: "~/work",
+        scope: "thread",
+        model: "gemini-4-neon",
+        effort: "high",
+      };
+
+      // Turn 1 in Thread A sets an explicit composer override.
+      const d1 = createFakeDelivery<AntigravityConfig>(baseCfg, {
+        channelId: "chan-sticky",
+        rootId: "root-sticky-a",
+        eventId: "e-st-1",
+        model: "gemini-3.8-flash",
+        effort: "medium",
+        content: "Use flash medium for this thread",
+      });
+      await agentType.run!(d1.delivery);
+      assert.deepEqual(await d1.workingPromises[0], { ok: true });
+
+      const peer = harness.spawns[0].peer;
+      const savedAfterD1 = JSON.parse(
+        harness.storageData.get("com.iloveitaly.antigravity.sessions.v1:agent-1") ?? "{}",
+      ) as Record<string, StoredBinding>;
+      assert.equal(savedAfterD1["chan-sticky/root-sticky-a"]?.model, "gemini-3.8-flash");
+      assert.equal(savedAfterD1["chan-sticky/root-sticky-a"]?.effort, "medium");
+
+      // Turn 2 in Thread A arrives after Buzz resets the composer picker (empty model/effort).
+      // Because session/resume restores flash/medium on the server, no revert to neon/high occurs.
+      const reqStartD2 = peer.requests.length;
+      const d2 = createFakeDelivery<AntigravityConfig>(baseCfg, {
+        channelId: "chan-sticky",
+        rootId: "root-sticky-a",
+        eventId: "e-st-2",
+        model: "",
+        effort: "",
+        content: "Follow up in Thread A",
+      });
+      await agentType.run!(d2.delivery);
+      assert.deepEqual(await d2.workingPromises[0], { ok: true });
+      const d2ConfigCalls = peer.requests
+        .slice(reqStartD2)
+        .filter((r) => r.method === "session/set_config_option")
+        .map((r) => [r.params?.configId, r.params?.value]);
+      assert.deepEqual(d2ConfigCalls, []);
+      const savedAfterD2 = JSON.parse(
+        harness.storageData.get("com.iloveitaly.antigravity.sessions.v1:agent-1") ?? "{}",
+      ) as Record<string, StoredBinding>;
+      assert.equal(savedAfterD2["chan-sticky/root-sticky-a"]?.model, "gemini-3.8-flash");
+      assert.equal(savedAfterD2["chan-sticky/root-sticky-a"]?.effort, "medium");
+
+      // Cold restart / stale session recovery with empty composer picker still restores
+      // Thread A's persisted sticky model & effort on fresh session/new.
+      const coldHarness = createFakeBuzzContext({
+        homeDir: "/Users/alice",
+        initialStorage: Object.fromEntries(harness.storageData),
+      });
+      try {
+        await plugin.apply(coldHarness.ctx);
+        const coldType = coldHarness.getRegisteredType<AntigravityConfig>("antigravity");
+        const dCold = createFakeDelivery<AntigravityConfig>(baseCfg, {
+          channelId: "chan-sticky",
+          rootId: "root-sticky-a",
+          eventId: "e-st-cold",
+          model: "",
+          effort: "",
+          content: "Cold follow up in Thread A",
+        });
+        await coldType.run!(dCold.delivery);
+        assert.deepEqual(await dCold.workingPromises[0], { ok: true });
+        const coldConfigCalls = coldHarness.spawns[0].peer.requests
+          .filter((r) => r.method === "session/set_config_option")
+          .map((r) => [r.params?.configId, r.params?.value]);
+        assert.deepEqual(coldConfigCalls, [
+          ["mode", "auto"],
+          ["model", "gemini-3.8-flash"],
+          ["thought_level", "medium"],
+        ]);
+      } finally {
+        await coldHarness.dispose();
+      }
+
+      // Turn 3 in Thread A switches to a different model without explicit effort;
+      // stale sticky effort ("medium") must NOT leak from flash.
+      const reqStartD3 = peer.requests.length;
+      const d3 = createFakeDelivery<AntigravityConfig>(baseCfg, {
+        channelId: "chan-sticky",
+        rootId: "root-sticky-a",
+        eventId: "e-st-3",
+        model: "gemini-pro-orchestrator",
+        effort: "",
+        content: "Switch to orchestrator",
+      });
+      await agentType.run!(d3.delivery);
+      assert.deepEqual(await d3.workingPromises[0], { ok: true });
+      const d3ConfigCalls = peer.requests
+        .slice(reqStartD3)
+        .filter((r) => r.method === "session/set_config_option")
+        .map((r) => [r.params?.configId, r.params?.value]);
+      assert.deepEqual(d3ConfigCalls, [["model", "gemini-pro-orchestrator"]]);
+
+      // Turn 4 in Thread A with empty picker stays on orchestrator without reverting or leaking effort.
+      const reqStartD4 = peer.requests.length;
+      const d4 = createFakeDelivery<AntigravityConfig>(baseCfg, {
+        channelId: "chan-sticky",
+        rootId: "root-sticky-a",
+        eventId: "e-st-4",
+        model: "",
+        effort: "",
+        content: "Follow up on orchestrator",
+      });
+      await agentType.run!(d4.delivery);
+      assert.deepEqual(await d4.workingPromises[0], { ok: true });
+      const d4ConfigCalls = peer.requests
+        .slice(reqStartD4)
+        .filter((r) => r.method === "session/set_config_option")
+        .map((r) => [r.params?.configId, r.params?.value]);
+      assert.deepEqual(d4ConfigCalls, []);
+      const savedAfterD4 = JSON.parse(
+        harness.storageData.get("com.iloveitaly.antigravity.sessions.v1:agent-1") ?? "{}",
+      ) as Record<string, StoredBinding>;
+      assert.equal(savedAfterD4["chan-sticky/root-sticky-a"]?.model, "gemini-pro-orchestrator");
+      assert.equal(savedAfterD4["chan-sticky/root-sticky-a"]?.effort, undefined);
+
+      // Thread B remains unaffected and uses agent defaults.
+      const reqStartB = peer.requests.length;
+      const dB = createFakeDelivery<AntigravityConfig>(baseCfg, {
+        channelId: "chan-sticky",
+        rootId: "root-sticky-b",
+        eventId: "e-st-b1",
+        model: "",
+        effort: "",
+        content: "Separate thread uses defaults",
+      });
+      await agentType.run!(dB.delivery);
+      assert.deepEqual(await dB.workingPromises[0], { ok: true });
+      const dBConfigCalls = peer.requests
+        .slice(reqStartB)
+        .filter((r) => r.method === "session/set_config_option")
+        .map((r) => [r.params?.configId, r.params?.value]);
+      assert.deepEqual(dBConfigCalls, [["mode", "auto"]]);
+
+      // Mid-turn steer: empty follow-up inherits the in-flight turn's sticky model/effort and steers.
+      holdNextPrompt = true;
+      const dC1 = createFakeDelivery<AntigravityConfig>(baseCfg, {
+        channelId: "chan-sticky",
+        rootId: "root-sticky-c",
+        eventId: "e-st-c1",
+        model: "gemini-3.8-flash",
+        effort: "low",
+        content: "Start active override turn",
+      });
+      await agentType.run!(dC1.delivery);
+      assert.equal(heldResolvers.length, 1);
+
+      const dC2 = createFakeDelivery<AntigravityConfig>(baseCfg, {
+        channelId: "chan-sticky",
+        rootId: "root-sticky-c",
+        eventId: "e-st-c2",
+        model: "",
+        effort: "",
+        content: "Steer while active",
+      });
+      await agentType.run!(dC2.delivery);
+      assert.deepEqual(dC2.acknowledgedCalls, [{ steering: true }]);
+      assert.equal(heldResolvers.length, 2, "must steer live session instead of queueing");
+      heldResolvers[0]({ stopReason: "end_turn" });
+      heldResolvers[1]({ stopReason: "end_turn" });
+      assert.deepEqual(await dC2.workingPromises[0], { ok: true });
+      assert.deepEqual(await dC1.workingPromises[0], { ok: true });
+      holdNextPrompt = false;
+
+      // New session clears Thread A's sticky model/effort back to agent defaults.
+      const agent = createFakeAgent(baseCfg);
+      await agentType.sessionControls!.run(
+        agent,
+        { channelId: "chan-sticky", root: "root-sticky-a" },
+        "new",
+      );
+
+      const reqStartReset = peer.requests.length;
+      const dAfterReset = createFakeDelivery<AntigravityConfig>(baseCfg, {
+        channelId: "chan-sticky",
+        rootId: "root-sticky-a",
+        eventId: "e-st-5",
+        model: "",
+        effort: "",
+        content: "Fresh session uses defaults again",
+      });
+      await agentType.run!(dAfterReset.delivery);
+      assert.deepEqual(await dAfterReset.workingPromises[0], { ok: true });
+      const resetConfigCalls = peer.requests
+        .slice(reqStartReset)
+        .filter((r) => r.method === "session/set_config_option")
+        .map((r) => [r.params?.configId, r.params?.value]);
+      assert.deepEqual(resetConfigCalls, [["mode", "auto"]]);
+      const savedAfterReset = JSON.parse(
+        harness.storageData.get("com.iloveitaly.antigravity.sessions.v1:agent-1") ?? "{}",
+      ) as Record<string, StoredBinding>;
+      assert.equal(savedAfterReset["chan-sticky/root-sticky-a"]?.model, undefined);
+      assert.equal(savedAfterReset["chan-sticky/root-sticky-a"]?.effort, undefined);
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  it("frames <buzz-event> steers into <new-message-arrived-while-you-were-working>, preserves cache without re-calling Delivery.route, and scopes prompt errors per sequence", async () => {
+    const plugin = await loadPlugin();
+    const promptsSent: string[] = [];
+    let promptIndex = 0;
+    let rejectPrompt1!: (err: Error) => void;
+    let resolvePrompt2!: (res: { stopReason: string }) => void;
+    let prompt1Started!: () => void;
+    const prompt1StartedPromise = new Promise<void>((r) => {
+      prompt1Started = r;
+    });
+    let prompt2Started!: () => void;
+    const prompt2StartedPromise = new Promise<void>((r) => {
+      prompt2Started = r;
+    });
+
+    const harness = createFakeBuzzContext({
+      harnessOverrides: {
+        turnPrompt: async (delivery, conversation) => {
+          const text =
+            delivery.trigger.type === "mention" ? delivery.trigger.event.content : "wake";
+          const ev =
+            delivery.trigger.type === "mention"
+              ? delivery.trigger.event
+              : { id: "wake", pubkey: "owner-1", content: "wake" };
+          return {
+            text: `<context>\nChannel: #${conversation.channel}\n</context>\n<buzz-event>\n${JSON.stringify({ id: ev.id, pubkey: ev.pubkey })}\nRequest: ${JSON.stringify(text)}\n</buzz-event>`,
+            cursor: `cur-${ev.id}`,
+            restore: () => {},
+          };
+        },
+      },
+      onSpawn: () => ({
+        handlers: {
+          "session/prompt": async (params, _req, peer) => {
+            promptIndex += 1;
+            const sessionId = String(params.sessionId);
+            const blocks = params.prompt as Array<{ type: string; text?: string }>;
+            promptsSent.push(blocks.map((b) => b.text ?? "").join(""));
+            if (promptIndex === 1) {
+              prompt1Started();
+              return await new Promise((_resolve, reject) => {
+                rejectPrompt1 = reject;
+              });
+            }
+            prompt2Started();
+            peer.emitSessionUpdate(sessionId, {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Steered reply wins" },
+            });
+            return await new Promise((resolve) => {
+              resolvePrompt2 = resolve;
+            });
+          },
+        },
+      }),
+    });
+
+    try {
+      await plugin.apply(harness.ctx);
+      const agentType = harness.getRegisteredType<AntigravityConfig>("antigravity");
+      const cfg: AntigravityConfig = {
+        ...agentType.defaults().config,
+        model: "route:auto",
+      };
+
+      let routeCount = 0;
+      const d1 = createFakeDelivery(cfg, {
+        channelId: "chan-steer-xml",
+        rootId: "root-steer-xml",
+        eventId: "e1",
+        content: "Initial work",
+        route: async () => {
+          routeCount += 1;
+          return { model: "gemini-4-pro", effort: "medium" };
+        },
+      });
+      await agentType.run!(d1.delivery);
+      await prompt1StartedPromise;
+
+      const dSteer = createFakeDelivery(cfg, {
+        channelId: "chan-steer-xml",
+        rootId: "root-steer-xml",
+        eventId: "e2",
+        content: "Focus on tests now",
+        route: async () => {
+          routeCount += 1;
+          return { model: "gemini-4-flash", effort: "low" };
+        },
+      });
+      await agentType.run!(dSteer.delivery);
+      await prompt2StartedPromise;
+
+      // Prompt 1 rejects just before prompt 2 succeeds cleanly -> turn must succeed
+      rejectPrompt1(new Error("stale prompt 1 transient failure"));
+      resolvePrompt2({ stopReason: "end_turn" });
+
+      assert.deepEqual(await d1.workingPromises[0], { ok: true });
+      assert.deepEqual(await dSteer.workingPromises[0], { ok: true });
+      assert.equal(routeCount, 1, "Steering must not re-call Delivery.route");
+      assert.ok(promptsSent[1].includes("<new-message-arrived-while-you-were-working>"));
+      assert.ok(!promptsSent[1].includes("<buzz-event>"));
+      assert.ok(promptsSent[1].includes("Note: A new message arrived while you were working."));
+      assert.equal(harness.replies[0]?.text, "Steered reply wins");
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  it("uses assigned conversationFolder as cwd, passes home workspace via --add-dir + systemPrompt, and keeps multiple worktrees warm side by side", async () => {
+    const plugin = await loadPlugin();
+    let resolveWorktreeATurn!: () => void;
+    const worktreeATurnGate = new Promise<void>((r) => {
+      resolveWorktreeATurn = r;
+    });
+    let worktreeAStarted!: () => void;
+    const worktreeAStartedPromise = new Promise<void>((r) => {
+      worktreeAStarted = r;
+    });
+    let promptCount = 0;
+
+    const harness = createFakeBuzzContext({
+      homeDir: "/Users/alice",
+      existingDirs: ["/Users/alice/.buzz", "/work/tree-a", "/work/tree-b"],
+      onSpawn: () => ({
+        handlers: {
+          "session/prompt": async () => {
+            promptCount += 1;
+            if (promptCount === 1) {
+              worktreeAStarted();
+              await worktreeATurnGate;
+            }
+            return { stopReason: "end_turn" };
+          },
+        },
+      }),
+    });
+
+    try {
+      await plugin.apply(harness.ctx);
+      const agentType = harness.getRegisteredType<AntigravityConfig>("antigravity");
+      const cfg = agentType.defaults().config;
+
+      await harness.ctx.agents.assignConversationFolder!(
+        "agent-1",
+        { channelId: "chan-wt", root: "root-a" },
+        "/work/tree-a",
+      );
+      await harness.ctx.agents.assignConversationFolder!(
+        "agent-1",
+        { channelId: "chan-wt", root: "root-b" },
+        "/work/tree-b",
+      );
+
+      await agentType.sessions!.ready!("agent-1", "chan-wt/root-a");
+
+      const dA = createFakeDelivery(cfg, {
+        channelId: "chan-wt",
+        rootId: "root-a",
+        eventId: "wt-a-1",
+        content: "Work in tree A",
+      });
+      const dB = createFakeDelivery(cfg, {
+        channelId: "chan-wt",
+        rootId: "root-b",
+        eventId: "wt-b-1",
+        content: "Work in tree B",
+      });
+
+      const runA = agentType.run!(dA.delivery);
+      await worktreeAStartedPromise;
+      await agentType.run!(dB.delivery);
+      await dB.workingPromises[0];
+
+      assert.equal(harness.spawns.length, 2);
+      assert.equal(harness.spawns[0].options.cwd, "/work/tree-a");
+      assert.deepEqual(harness.spawns[0].options.args, [
+        "--add-dir",
+        "/Users/alice/.buzz",
+      ]);
+      assert.equal(harness.spawns[1].options.cwd, "/work/tree-b");
+      assert.deepEqual(harness.spawns[1].options.args, [
+        "--add-dir",
+        "/Users/alice/.buzz",
+      ]);
+      assert.equal(harness.systemPromptCalls[0]?.workspace, "/Users/alice/.buzz");
+      assert.equal(
+        harness.spawns[0].peer.killed,
+        false,
+        "Starting tree-b for the same agent must not kill active/warm tree-a process",
+      );
+
+      resolveWorktreeATurn();
+      await runA;
+      assert.deepEqual(await dA.workingPromises[0], { ok: true });
     } finally {
       await harness.dispose();
     }

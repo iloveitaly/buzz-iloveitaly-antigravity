@@ -19,7 +19,37 @@ export type McpToolCallEvent = Readonly<{
   toolName: string;
   succeeded: boolean;
   isAnswering: boolean;
+  postedText?: string;
+  sentMessageId?: string;
 }>;
+
+export function extractSentEventIds(text: string): string[] {
+  const ids: string[] = [];
+  for (const match of text.matchAll(/\bsent ([0-9a-f]{64})\b/g)) {
+    if (match[1]) ids.push(match[1]);
+  }
+  return ids;
+}
+
+export function extractSentEventIdFromMcpResult(result: unknown): string | undefined {
+  if (typeof result === "string") {
+    return extractSentEventIds(result)[0];
+  }
+  if (!isRecord(result)) return undefined;
+  if (Array.isArray(result.content)) {
+    for (const entry of result.content) {
+      if (isRecord(entry) && typeof entry.text === "string") {
+        const id = extractSentEventIds(entry.text)[0];
+        if (id) return id;
+      }
+    }
+  }
+  try {
+    return extractSentEventIds(JSON.stringify(result))[0];
+  } catch {
+    return undefined;
+  }
+}
 
 export type BuzzMcpTracker = Readonly<{
   handler: McpHandler;
@@ -73,10 +103,23 @@ export function wrapBuzzMcpHandler(
       if (toolName) {
         const succeeded = didToolCallSucceed(response);
         const isAnswering = ANSWERING_BUZZ_TOOLS.has(toolName);
+        const args = isRecord(params?.arguments) ? params.arguments : undefined;
+        const postedText =
+          typeof args?.text === "string" && args.text.trim().length > 0 ? args.text : undefined;
+        const sentMessageId =
+          succeeded && isRecord(response)
+            ? extractSentEventIdFromMcpResult(response.result)
+            : undefined;
         if (succeeded && isAnswering && callGeneration === generation) {
           answered = true;
         }
-        onToolCall?.({ toolName, succeeded, isAnswering });
+        onToolCall?.({
+          toolName,
+          succeeded,
+          isAnswering,
+          ...(postedText !== undefined ? { postedText } : {}),
+          ...(sentMessageId ? { sentMessageId } : {}),
+        });
       }
     }
 
@@ -98,21 +141,34 @@ export async function startBuzzMcpSession(
   agent: AgentHandle,
   cwd: string,
   conversation?: HarnessConversation,
-  options?: Readonly<{ sandbox?: boolean }>,
+  options?: Readonly<{
+    sandbox?: boolean;
+    contextTokens?: () => number | undefined;
+    onToolCall?: (event: McpToolCallEvent) => void;
+  }>,
 ): Promise<BuzzMcpSession> {
   // Withhold host.readFile in sandboxed mode because Buzz's native readFile does not
   // yet enforce canonical symlink confinement to cwd. In Full access mode, still guard
   // against absolute paths and .. traversal.
   const allowHostRead = options?.sandbox === false && typeof ctx.host.readFile === "function";
-  const readOption = allowHostRead
-    ? {
-        read: (filePath: string) =>
-          ctx.host.readFile!(validateWorkspaceRelativePath(filePath), { cwd }),
-      }
-    : undefined;
+  const toolsOptions: {
+    read?: (path: string) => Promise<Uint8Array>;
+    contextTokens?: () => number | undefined;
+  } = {};
+  if (allowHostRead) {
+    toolsOptions.read = (filePath: string) =>
+      ctx.host.readFile!(validateWorkspaceRelativePath(filePath), { cwd });
+  }
+  if (options?.contextTokens) {
+    toolsOptions.contextTokens = options.contextTokens;
+  }
 
-  const baseHandler = ctx.agents.harness.tools(agent, conversation, readOption);
-  const tracker = wrapBuzzMcpHandler(baseHandler);
+  const baseHandler = ctx.agents.harness.tools(
+    agent,
+    conversation,
+    Object.keys(toolsOptions).length > 0 ? toolsOptions : undefined,
+  );
+  const tracker = wrapBuzzMcpHandler(baseHandler, options?.onToolCall);
   let server: HostMcpServer | undefined = await ctx.host.serveMcp!(tracker.handler);
 
   const mcpServers: readonly McpServer[] = [
