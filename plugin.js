@@ -1577,6 +1577,9 @@ function createTurnActivityTracker(callbacks) {
 		resetAssistantText: () => {
 			assistantText = "";
 		},
+		resetLastStep: () => {
+			lastStepKey = void 0;
+		},
 		getTitle: () => emittedTitle
 	};
 }
@@ -1916,6 +1919,107 @@ var textEncoder = new TextEncoder();
 var STEER_NOTE = "\n\nNote: A new message arrived while you were working. Continue your in-progress work and incorporate the new message if it's relevant; if it's unrelated, you may briefly acknowledge it and carry on.";
 var EVENT_TAG = "buzz-event";
 var STEER_TAG = "new-message-arrived-while-you-were-working";
+var LEADING_MENTIONS_RE = /^(\s*(?:(?:\[@[^\]]+\]\(nostr:[a-z0-9]+\)|nostr:(?:npub|nprofile)1[a-z0-9]+|@[\w.-]+)[:,]?\s+)*)/iu;
+var QUEUE_COMMAND_RE = /^\/(?:queue|q)(?=\s)([\s\S]*)$/i;
+var LEGACY_EVENT_REQUEST_RE = /^(\{[^\n]*\})\nRequest: ("[^\n]*")$/;
+function quotedJson(value) {
+	return JSON.stringify(value).replaceAll("<", "\\u003c").replaceAll(">", "\\u003e");
+}
+/**
+* Detects a leading `/queue` or `/q` command (at the start of the message or
+* immediately after leading Buzz mentions) and returns the message with only
+* the command token removed. Bare `/q` or `/queue` with no body is ignored.
+*/
+function parseQueuePrefix(content) {
+	const leading = LEADING_MENTIONS_RE.exec(content)?.[1] ?? "";
+	const rest = content.slice(leading.length);
+	const cmdMatch = QUEUE_COMMAND_RE.exec(rest);
+	if (!cmdMatch) return {
+		queued: false,
+		stripped: content
+	};
+	const afterCmd = cmdMatch[1] ?? "";
+	const body = afterCmd.trimStart();
+	if (body.length === 0) return {
+		queued: false,
+		stripped: content
+	};
+	const prefixMentions = leading.trim();
+	if (!prefixMentions) return {
+		queued: true,
+		stripped: body
+	};
+	return {
+		queued: true,
+		stripped: `${prefixMentions}${/^\r?\n/.test(afterCmd) ? "\n" : " "}${body}`
+	};
+}
+function shouldQueueDelivery(delivery) {
+	if (delivery.trigger.type !== "mention") return false;
+	return parseQueuePrefix(delivery.trigger.event.content).queued;
+}
+function findSingleEventSection(turnText) {
+	const startRe = /(?:^|\n)<buzz-event>\n/g;
+	const endRe = /\n<\/buzz-event>(?=\n|$)/g;
+	const starts = [];
+	let match;
+	while ((match = startRe.exec(turnText)) !== null) starts.push({ bodyStart: match.index + match[0].length });
+	const ends = [];
+	while ((match = endRe.exec(turnText)) !== null) ends.push({ bodyEnd: match.index });
+	if (starts.length !== 1 || ends.length !== 1) return void 0;
+	const { bodyStart } = starts[0];
+	const { bodyEnd } = ends[0];
+	if (bodyEnd < bodyStart) return void 0;
+	return {
+		bodyStart,
+		bodyEnd
+	};
+}
+/**
+* Strips a leading `/queue` or `/q` prefix from a turn prompt before sending
+* it to the agent. Rewrites the JSON `content` inside `<buzz-event>` for
+* Buzz's XML-framed prompts, or strips directly for plain-text prompts.
+*/
+function stripQueuePrefixFromTurnPrompt(turnText) {
+	const section = findSingleEventSection(turnText);
+	if (section) {
+		const trimmed = turnText.slice(section.bodyStart, section.bodyEnd).trim();
+		const legacyMatch = LEGACY_EVENT_REQUEST_RE.exec(trimmed);
+		if (legacyMatch?.[1] && legacyMatch[2]) try {
+			const event = JSON.parse(legacyMatch[1]);
+			const request = JSON.parse(legacyMatch[2]);
+			if (isRecord(event) && typeof request === "string") {
+				const parsedReq = parseQueuePrefix(request);
+				const parsedContent = typeof event.content === "string" ? parseQueuePrefix(event.content) : void 0;
+				if (!parsedReq.queued && !parsedContent?.queued) return turnText;
+				const updatedBody = `${quotedJson(parsedContent?.queued ? {
+					...event,
+					content: parsedContent.stripped
+				} : event)}\nRequest: ${quotedJson(parsedReq.stripped)}`;
+				return turnText.slice(0, section.bodyStart) + updatedBody + turnText.slice(section.bodyEnd);
+			}
+		} catch {
+			return turnText;
+		}
+		try {
+			const parsed = JSON.parse(trimmed);
+			if (isRecord(parsed) && typeof parsed.content === "string") {
+				const result = parseQueuePrefix(parsed.content);
+				if (!result.queued) return turnText;
+				const updatedBody = quotedJson({
+					...parsed,
+					content: result.stripped
+				});
+				return turnText.slice(0, section.bodyStart) + updatedBody + turnText.slice(section.bodyEnd);
+			}
+		} catch {
+			return turnText;
+		}
+		return turnText;
+	}
+	if (/^\s*<[a-z][\w-]*>/i.test(turnText)) return turnText;
+	return parseQueuePrefix(turnText).stripped;
+}
 function quoteLiteralPaths(paths) {
 	return paths.map((path) => JSON.stringify(path).replaceAll("<", "\\u003c").replaceAll(">", "\\u003e")).join(", ");
 }
@@ -2528,6 +2632,7 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 					});
 				}
 			}
+			refreshQueuedSteps(slot);
 			cleanupSlotIfEmpty(slot);
 		}
 		await bridgePool.recycle(agentKey);
@@ -2576,9 +2681,20 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 	function cleanupSlotIfEmpty(slot) {
 		if (!slot.active && slot.queue.length === 0 && slots.get(slot.key) === slot) slots.delete(slot.key);
 	}
+	function refreshQueuedSteps(slot) {
+		for (let i = 0; i < slot.queue.length; i++) {
+			const item = slot.queue[i];
+			const position = i + 1;
+			if (!item.cancelled && item.lastQueuePosition !== position) {
+				item.lastQueuePosition = position;
+				item.spec.delivery.step?.("Queued", position > 1 ? `#${position} in queue` : "waiting for current turn");
+			}
+		}
+	}
 	async function drainQueue(slot) {
 		while (!slot.active && slot.queue.length > 0) {
 			const queued = slot.queue.shift();
+			refreshQueuedSteps(slot);
 			queued.cleanupAbort();
 			if (queued.cancelled || disposed || queued.spec.delivery.signal.aborted && !isTimeoutAbort(queued.spec.delivery.signal) || isRuntimeConfigStale(queued.spec.delivery.agent.key, queued.spec.runtimeConfigGeneration)) {
 				queued.resolveDone({
@@ -2647,6 +2763,7 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 			}
 		};
 		slot.active = activeTurn;
+		if (alreadyAcknowledged) delivery.step?.("Starting");
 		bindings.markActive(delivery.agent.key, conversation.key, {
 			channelId: conversation.channel,
 			...conversation.root ? { root: conversation.root } : {},
@@ -2853,7 +2970,7 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 				return;
 			}
 			const prompt = activePrompt;
-			const initialPromptText = withReferencedSkills(prompt.text, delivery);
+			const initialPromptText = withReferencedSkills(stripQueuePrefixFromTurnPrompt(prompt.text), delivery);
 			let currentDelivery = delivery;
 			let currentConversation = conversation;
 			let latestCursor = prompt.cursor;
@@ -3011,6 +3128,8 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 					actionCorrelated = false;
 					mcpTracker.reset();
 					activity.resetAssistantText();
+					activity.resetLastStep();
+					steerDelivery.step?.("Steering");
 					steerDelivery.accepted?.();
 					trackPrompt(client.sessionPrompt(currentSessionId, steerPromptText));
 					return "steered";
@@ -3202,8 +3321,9 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 				await startTurn(slot, { spec });
 				return;
 			}
+			const forceQueue = shouldQueueDelivery(delivery);
 			const routeSteerMatches = typeof delivery.route === "function" && !deliveryModel && !deliveryEffort;
-			const canSteerActive = active !== void 0 && slot.queue.length === 0 && (routeSteerMatches || active.model === resolvedModels.desiredModel && active.effort === resolvedModels.desiredEffort) && active.sandbox === config.sandbox && active.includeDefaultCustomizations === config.includeDefaultCustomizations && active.minimalPrompt === config.minimalPrompt && active.cwd === cwd;
+			const canSteerActive = !forceQueue && active !== void 0 && slot.queue.length === 0 && (routeSteerMatches || active.model === resolvedModels.desiredModel && active.effort === resolvedModels.desiredEffort) && active.sandbox === config.sandbox && active.includeDefaultCustomizations === config.includeDefaultCustomizations && active.minimalPrompt === config.minimalPrompt && active.cwd === cwd;
 			if (canSteerActive && active.phase === "starting") {
 				await active.readyForSteer;
 				continue;
@@ -3236,6 +3356,7 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 					ok: true,
 					stopped: true
 				});
+				refreshQueuedSteps(liveSlot);
 				cleanupSlotIfEmpty(liveSlot);
 			};
 			const onAbort = () => {
@@ -3250,6 +3371,7 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 			delivery.interruptible?.(cancelQueued);
 			delivery.workingUntil(done);
 			slot.queue.push(queued);
+			refreshQueuedSteps(slot);
 			return;
 		}
 	}

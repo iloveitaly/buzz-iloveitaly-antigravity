@@ -1,0 +1,87 @@
+# Buzz Antigravity — Product & Design Overview
+
+> This document tracks the product goals, core feature set, and product/UX design decisions for **Buzz Antigravity** (`com.iloveitaly.antigravity`). Deep technical and implementation details intentionally live outside this document.
+
+---
+
+## 1. Product Vision & Goals
+
+**Buzz Antigravity** brings local Google Antigravity coding agents natively into **Block Buzz Desktop** as first-class workspace members.
+
+Core goals:
+- **One plugin, many specialized agents:** Install the plugin once and spin up as many distinct Buzz agents as needed, each anchored to its own local working directory (`pwd`) and `AGENTS.md` persona/instructions.
+- **Native Buzz ergonomics:** Agents feel like built-in Buzz agents—supporting channels, threads, DMs, Solo chats, live activity bubbles, transcripts, session controls, and composer completions.
+- **Local-first control & transparency:** Everything runs locally via the user's signed-in Antigravity CLI without storing API keys in Buzz, and users always have clear visibility into what each agent is doing.
+
+---
+
+## 2. Core Feature Set
+
+### Multi-Workspace & `AGENTS.md`-Driven Personas
+- Each agent is configured with its own local workspace directory (`pwd`) during creation or in **Settings → Runtime**.
+- Live `AGENTS.md` detection and preview confirms that an agent is pointed at the right folder before or after saving.
+- Individual conversations can optionally be assigned their own conversation folder (such as a separate git worktree), allowing multiple branches/worktrees to stay active side by side under one agent.
+
+### Prompt & Customization Isolation
+- **Minimal Buzz prompt (opt-in):** Strips Buzz's full default persona/prompt scaffolding down to minimal identity and messaging routing so `<pwd>/AGENTS.md` fully owns how the agent behaves.
+- **Skip default customizations (opt-in):** Excludes global user-level Antigravity rules and skills so a workspace's own `AGENTS.md` and local rules operate cleanly in isolation.
+
+### Workspace-Scoped `sops/` Autocomplete
+- Typing `sops/` in the Buzz composer surfaces Markdown SOP files from the addressed agent's workspace, complete with short summaries.
+- Suggestions stay strictly scoped to a single addressed Antigravity agent and are never merged across different agents.
+
+### Conversation Continuity, Session Controls & Activity Transcripts
+- Conversations persist across turns (scoped per **thread** by default, or per **channel** when configured).
+- Supports Buzz's native session controls: **Stop** (interrupt active or queued work), **New session** (start fresh without deleting chat history), and **Compact** (compress long-running context).
+- Provides a per-agent **Activity** view showing live and historical turns per conversation.
+- Supports Buzz **watches** and **timers** as isolated standalone turns that do not interfere with ongoing chat conversations.
+
+### Dynamic Models, Thinking Levels & Routing
+- Discovers available models and thinking levels directly from the user's local Antigravity installation.
+- Supports provider-wide defaults, per-agent defaults, per-message composer overrides (carried stickily through a conversation), and Buzz model-routing selections.
+
+### Follow-Up Messages: Steer vs. Queue & Visual Cues
+- **Steer by default:** Sending a follow-up message while an agent is actively working steers the active turn immediately, provided the runtime settings (model, thinking level, workspace, sandbox, and prompt flags) still match.
+- **Explicit queueing (`/queue` or `/q`):** Prefixing a message with `/queue` or `/q` (either at the start of the message or immediately after a leading `@Agent` mention) forces the message to queue behind the active turn instead of steering it.
+- **Clean prompt delivery:** The leading `/queue` or `/q` prefix is stripped before the agent sees the message—including if the active turn happened to finish right before the message arrived.
+- **Automatic queueing & ordering:** Follow-ups that change model/thinking/runtime settings—or that arrive while another message is already queued—queue in strict FIFO order so later messages never jump ahead of earlier queued work.
+- **In-chat visual cues:** Ephemeral per-message activity bubbles distinguish state directly beneath each user message:
+  - **Queued:** `Queued · waiting for current turn` (or `Queued · #2 in queue`, updating dynamically as earlier items finish or are stopped), transitioning to `Starting` once dequeued.
+  - **Steering:** `Steering` immediately upon handoff, transitioning cleanly into live agent activity (`thinking`, tool calls, `writing reply`) on the next update.
+  - Each queued message remains individually stoppable without cancelling the active turn.
+
+---
+
+## 3. Product & UX Design Decisions
+
+### Steer by default; `/queue` and `/q` to queue
+- **Decision:** Follow-ups steer the active turn by default; users opt into queueing per message with `/queue` or `/q`.
+- **Rationale:** In live chat collaboration, mid-turn clarifications, corrections, and pivots are the most frequent follow-ups. Explicit `/queue` / `/q` covers the "do this next once you're done" case without forcing users to wait until the agent goes idle before typing their next task.
+
+### Inline prefix instead of a keyboard shortcut
+- **Decision:** Trigger queueing via a message prefix (`/queue`, `/q`) rather than a hotkey or custom send button.
+- **Rationale:** Buzz Desktop's plugin surface does not expose composer keybindings, custom send buttons, or steer-vs-queue delivery hints. A prefix works reliably across channels, threads, DMs, and Solo chats from a plugin alone.
+- **Known UX edge case:** Buzz Desktop's built-in `/` skill autocomplete may appear briefly while typing `/q` until Space is pressed; pressing Space dismisses it cleanly.
+
+### Ephemeral activity bubbles over emoji reactions for Queue/Steer cues
+- **Decision:** Communicate queued vs. steering status through Buzz's ephemeral per-message activity bubbles rather than emoji reactions.
+- **Rationale:**
+  - Ephemeral bubbles appear instantaneously, display live queue position, stay visible for the entire time a message is waiting, and pair natively with the per-message Stop control.
+  - Emoji reactions publish persistent Nostr events visible to everyone in shared channels, add relay/audit-log noise for transient transport state, and introduce async cleanup edge cases.
+  - If a persistent scrollback marker for steered messages is ever needed in the future, it should only be introduced as an explicit opt-in setting rather than default behavior.
+
+### Full access by default with opt-in per-agent OS sandbox
+- **Decision:** Default new agents to **Full access** (unsandboxed) and offer an explicit **Sandbox** toggle per agent.
+- **Rationale:** Workspace-driven `AGENTS.md` workflows routinely rely on local tooling, git, builds, and network access. Defaulting to Full access avoids silent breakage out of the box while keeping OS-level sandboxing one toggle away for untrusted or restricted workflows.
+
+### Strict per-agent isolation
+- **Decision:** Keep workspaces, conversation sessions, and `sops/` suggestions strictly isolated per agent.
+- **Rationale:** Users run multiple Antigravity agents specifically to separate roles and repositories; merging context or SOPs across agents would leak instructions between unrelated projects.
+
+---
+
+## 4. Non-Goals & Boundaries
+
+- **Desktop-local only:** This plugin runs the user's local `agy` CLI and does not target web-only or hosted execution environments.
+- **No credential storage:** Buzz never collects or stores Antigravity or Gemini API keys; authentication lives with the user's local CLI environment.
+- **No protected-agent containment claim:** Because Antigravity executes as an external local harness, it refuses Buzz's native protected-agent mode rather than offering weak or misleading containment.

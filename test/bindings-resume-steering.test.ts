@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { AntigravityConfig } from "../src/config.ts";
+import {
+  parseQueuePrefix,
+  stripQueuePrefixFromTurnPrompt,
+} from "../src/prompt.ts";
 import { FakeRpcError } from "./helpers/fake-acp-peer.ts";
 import {
   createFakeAgent,
@@ -626,7 +630,10 @@ describe("Persistent Conversation Bindings, Resume & Mid-Turn Steering", () => {
         status: "in_progress",
         rawInput: { file_path: "/Users/alice/work/b.ts" },
       });
-      assert.deepEqual(d2.steps, [{ tool: "write_file", target: "b.ts" }]);
+      assert.deepEqual(d2.steps, [
+        { tool: "Steering", target: undefined },
+        { tool: "write_file", target: "b.ts" },
+      ]);
 
       promptResolvers[0]({ stopReason: "end_turn" });
       await new Promise((r) => setTimeout(r, 10));
@@ -1701,6 +1708,350 @@ describe("Persistent Conversation Bindings, Resume & Mid-Turn Steering", () => {
       resolveWorktreeATurn();
       await runA;
       assert.deepEqual(await dA.workingPromises[0], { ok: true });
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  it("parses and strips /queue and /q prefixes across plain text, Buzz mentions, and <buzz-event> XML prompts", () => {
+    assert.deepEqual(parseQueuePrefix("/queue run tests"), {
+      queued: true,
+      stripped: "run tests",
+    });
+    assert.deepEqual(parseQueuePrefix("/q check logs"), {
+      queued: true,
+      stripped: "check logs",
+    });
+    assert.deepEqual(parseQueuePrefix("  /QUEUE\nline 1\nline 2"), {
+      queued: true,
+      stripped: "line 1\nline 2",
+    });
+    assert.deepEqual(
+      parseQueuePrefix("[@Antigravity](nostr:npub1abc123) /queue run tests"),
+      {
+        queued: true,
+        stripped: "[@Antigravity](nostr:npub1abc123) run tests",
+      },
+    );
+    assert.deepEqual(
+      parseQueuePrefix("/q [@Antigravity](nostr:npub1abc123) run tests"),
+      {
+        queued: true,
+        stripped: "[@Antigravity](nostr:npub1abc123) run tests",
+      },
+    );
+    assert.deepEqual(parseQueuePrefix("@Antigravity /q\nnext task"), {
+      queued: true,
+      stripped: "@Antigravity\nnext task",
+    });
+
+    // Negative cases: non-prefix, partial word match, or bare command with no body
+    for (const unchanged of [
+      "/query select 1",
+      "/quick check",
+      "/queueing theory",
+      "please check /queue status",
+      "/q",
+      "/queue   ",
+      "[@Antigravity](nostr:npub1abc123) /q   ",
+    ]) {
+      assert.deepEqual(parseQueuePrefix(unchanged), {
+        queued: false,
+        stripped: unchanged,
+      });
+    }
+
+    // Buzz XML <buzz-event> rewriting preserves angle-bracket escaping and leaves other sections alone
+    const xmlTurn = [
+      "<thread-context>",
+      '{"messages":[{"id":"m0","content":"/queue earlier context stays verbatim"}]}',
+      "</thread-context>",
+      "",
+      "<context>",
+      "Scope: thread",
+      "</context>",
+      "",
+      "<buzz-event>",
+      '{"id":"e2","pubkey":"owner","kind":9,"content":"/queue check \\u003ctag\\u003e next"}',
+      "</buzz-event>",
+    ].join("\n");
+    const strippedXml = stripQueuePrefixFromTurnPrompt(xmlTurn);
+    assert.ok(
+      strippedXml.includes("/queue earlier context stays verbatim"),
+      "thread-context must remain untouched",
+    );
+    assert.ok(
+      strippedXml.includes(
+        '{"id":"e2","pubkey":"owner","kind":9,"content":"check \\u003ctag\\u003e next"}',
+      ),
+      "<buzz-event> JSON content must have /queue stripped with < and > escaped",
+    );
+
+    // Non-event XML wakes remain untouched
+    const wakeXml = "<wake>\n/queue synthetic wake\n</wake>";
+    assert.equal(stripQueuePrefixFromTurnPrompt(wakeXml), wakeXml);
+
+    // Plain-text prompts strip cleanly
+    assert.equal(stripQueuePrefixFromTurnPrompt("/q follow up"), "follow up");
+  });
+
+  it("queues /queue and /q follow-ups behind an active Turn despite matching settings, strips the prefix, updates Queued/Starting steps, and strips on idle turns", async () => {
+    const plugin = await loadPlugin();
+    const promptResolvers: Array<(val: unknown) => void> = [];
+    const promptTexts: string[] = [];
+    let xmlCursorSeq = 1;
+
+    const harness = createFakeBuzzContext({
+      homeDir: "/Users/alice",
+      harnessOverrides: {
+        turnPrompt: async (delivery, conversation) => {
+          const cursor = `xml-cursor-${xmlCursorSeq++}`;
+          const ev =
+            delivery.trigger.type === "mention"
+              ? delivery.trigger.event
+              : { id: "w", pubkey: "host", kind: 9, content: "" };
+          const text = [
+            "<context>",
+            `Scope: thread`,
+            "</context>",
+            "",
+            "<buzz-event>",
+            JSON.stringify({
+              id: ev.id,
+              pubkey: ev.pubkey,
+              kind: ev.kind,
+              content: ev.content,
+            }),
+            "</buzz-event>",
+          ].join("\n");
+          return {
+            text,
+            cursor,
+            restore: () => {
+              harness.restoredPrompts.push(`${conversation.key}:${cursor}`);
+            },
+          };
+        },
+      },
+      onSpawn: () => ({
+        handlers: {
+          "session/prompt": (params, _req, peer) => {
+            const sid = String(params.sessionId);
+            const text = (params.prompt as Array<{ text: string }>)[0]?.text ?? "";
+            promptTexts.push(text);
+            return new Promise((resolve) => {
+              promptResolvers.push((val) => {
+                peer.emitSessionUpdate(sid, {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: `Done ${promptTexts.length}` },
+                });
+                resolve(val);
+              });
+            });
+          },
+        },
+      }),
+    });
+
+    try {
+      await plugin.apply(harness.ctx);
+      const agentType = harness.getRegisteredType<AntigravityConfig>("antigravity");
+      const cfg: AntigravityConfig = {
+        ...agentType.defaults().config,
+        workspace: "~/work",
+        scope: "thread",
+        model: "gemini-4-neon",
+        effort: "high",
+      };
+
+      // Turn 1 starts active
+      const d1 = createFakeDelivery<AntigravityConfig>(cfg, {
+        channelId: "chan-qp",
+        rootId: "root-qp",
+        eventId: "e1",
+        content: "Active work",
+      });
+      await agentType.run!(d1.delivery);
+      assert.equal(promptResolvers.length, 1);
+
+      // Follow-up #1 with /queue (same model/effort/flags) must queue, not steer
+      const d2 = createFakeDelivery<AntigravityConfig>(cfg, {
+        channelId: "chan-qp",
+        rootId: "root-qp",
+        eventId: "e2",
+        content: "/queue first queued task",
+      });
+      await agentType.run!(d2.delivery);
+
+      // Follow-up #2 with [@Agent](nostr:npub1...) /q must queue at position #2
+      const d3 = createFakeDelivery<AntigravityConfig>(cfg, {
+        channelId: "chan-qp",
+        rootId: "root-qp",
+        eventId: "e3",
+        content: "[@Antigravity](nostr:npub1abc) /q second queued task",
+      });
+      await agentType.run!(d3.delivery);
+
+      // Follow-up #3 with /q at position #3 (will be kept after d2 is cancelled)
+      const d4 = createFakeDelivery<AntigravityConfig>(cfg, {
+        channelId: "chan-qp",
+        rootId: "root-qp",
+        eventId: "e4",
+        content: "/q third queued task",
+      });
+      await agentType.run!(d4.delivery);
+
+      assert.equal(d1.supersededCount, 0, "queued deliveries must not supersede active turn");
+      assert.deepEqual(d2.acknowledgedCalls, [undefined]);
+      assert.deepEqual(d3.acknowledgedCalls, [undefined]);
+      assert.equal(promptResolvers.length, 1, "active turn must remain the only in-flight prompt");
+
+      assert.deepEqual(d2.steps, [{ tool: "Queued", target: "waiting for current turn" }]);
+      assert.deepEqual(d3.steps, [{ tool: "Queued", target: "#2 in queue" }]);
+      assert.deepEqual(d4.steps, [{ tool: "Queued", target: "#3 in queue" }]);
+
+      // Cancel d2 via its Stop callback; d3 and d4 must shift up and refresh their queue steps
+      await d2.interruptCallbacks[0]!();
+      assert.deepEqual(await d2.workingPromises[0], { ok: true, stopped: true });
+      assert.deepEqual(d3.steps, [
+        { tool: "Queued", target: "#2 in queue" },
+        { tool: "Queued", target: "waiting for current turn" },
+      ]);
+      assert.deepEqual(d4.steps, [
+        { tool: "Queued", target: "#3 in queue" },
+        { tool: "Queued", target: "#2 in queue" },
+      ]);
+
+      // Finish Turn 1 -> d3 dequeues, transitions to Starting, d4 shifts to waiting, prompt has /q stripped
+      promptResolvers[0]({ stopReason: "end_turn" });
+      assert.deepEqual(await d1.workingPromises[0], { ok: true });
+
+      const peer = harness.spawns[0].peer;
+      await peer.waitForRequest("session/prompt", (req) => {
+        const blocks = req.params?.prompt as Array<{ text: string }> | undefined;
+        return Boolean(blocks?.[0]?.text.includes("second queued task"));
+      });
+
+      assert.deepEqual(d3.steps.slice(0, 3), [
+        { tool: "Queued", target: "#2 in queue" },
+        { tool: "Queued", target: "waiting for current turn" },
+        { tool: "Starting", target: undefined },
+      ]);
+      assert.deepEqual(d4.steps, [
+        { tool: "Queued", target: "#3 in queue" },
+        { tool: "Queued", target: "#2 in queue" },
+        { tool: "Queued", target: "waiting for current turn" },
+      ]);
+      assert.ok(
+        promptTexts[1].includes('"content":"[@Antigravity](nostr:npub1abc) second queued task"'),
+        "queued /q prefix must be stripped from <buzz-event> JSON content",
+      );
+      assert.equal(promptTexts[1].includes("/q "), false);
+
+      // Finish d3 -> d4 runs with /q stripped
+      promptResolvers[1]({ stopReason: "end_turn" });
+      assert.deepEqual(await d3.workingPromises[0], { ok: true });
+
+      await peer.waitForRequest("session/prompt", (req) => {
+        const blocks = req.params?.prompt as Array<{ text: string }> | undefined;
+        return Boolean(blocks?.[0]?.text.includes("third queued task"));
+      });
+      assert.ok(
+        promptTexts[2].includes('"content":"third queued task"'),
+        "d4 /q prefix must be stripped",
+      );
+
+      promptResolvers[2]({ stopReason: "end_turn" });
+      assert.deepEqual(await d4.workingPromises[0], { ok: true });
+
+      // Idle conversation receiving /queue still starts immediately and strips prefix
+      const dIdle = createFakeDelivery<AntigravityConfig>(cfg, {
+        channelId: "chan-qp",
+        rootId: "root-qp",
+        eventId: "e5",
+        content: "/queue idle turn task",
+      });
+      await agentType.run!(dIdle.delivery);
+      assert.ok(
+        promptTexts[3].includes('"content":"idle turn task"'),
+        "idle turn must also strip leading /queue prefix",
+      );
+      assert.equal(
+        dIdle.steps.some((s) => s.tool === "Queued"),
+        false,
+        "idle turn must not emit Queued step",
+      );
+      promptResolvers[3]({ stopReason: "end_turn" });
+      assert.deepEqual(await dIdle.workingPromises[0], { ok: true });
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  it("resets activity step deduplication on steer so identical post-steer steps replace the Steering indicator", async () => {
+    const plugin = await loadPlugin();
+    const promptResolvers: Array<(val: unknown) => void> = [];
+
+    const harness = createFakeBuzzContext({
+      homeDir: "/Users/alice",
+      onSpawn: () => ({
+        handlers: {
+          "session/prompt": () =>
+            new Promise((resolve) => {
+              promptResolvers.push(resolve);
+            }),
+        },
+      }),
+    });
+
+    try {
+      await plugin.apply(harness.ctx);
+      const agentType = harness.getRegisteredType<AntigravityConfig>("antigravity");
+      const cfg: AntigravityConfig = {
+        ...agentType.defaults().config,
+        workspace: "~/work",
+        scope: "thread",
+      };
+
+      const d1 = createFakeDelivery<AntigravityConfig>(cfg, {
+        channelId: "chan-st-dedup",
+        rootId: "root-st-dedup",
+        eventId: "e1",
+        content: "Initial request",
+      });
+      await agentType.run!(d1.delivery);
+      const peer = harness.spawns[0].peer;
+
+      peer.emitSessionUpdate("fake-session-1", {
+        sessionUpdate: "agent_thought_chunk",
+        content: { type: "text", text: "Thinking before steer" },
+      });
+      assert.deepEqual(d1.steps, [{ tool: "thinking", target: undefined }]);
+
+      const d2 = createFakeDelivery<AntigravityConfig>(cfg, {
+        channelId: "chan-st-dedup",
+        rootId: "root-st-dedup",
+        eventId: "e2",
+        content: "Steer now",
+      });
+      await agentType.run!(d2.delivery);
+
+      assert.deepEqual(d2.steps, [{ tool: "Steering", target: undefined }]);
+
+      // Emitting the same "thinking" step after steering must NOT be suppressed by lastStepKey
+      peer.emitSessionUpdate("fake-session-1", {
+        sessionUpdate: "agent_thought_chunk",
+        content: { type: "text", text: "Thinking after steer" },
+      });
+      assert.deepEqual(d2.steps, [
+        { tool: "Steering", target: undefined },
+        { tool: "thinking", target: undefined },
+      ]);
+
+      promptResolvers[0]({ stopReason: "end_turn" });
+      promptResolvers[1]({ stopReason: "end_turn" });
+      assert.deepEqual(await d2.workingPromises[0], { ok: true });
+      assert.deepEqual(await d1.workingPromises[0], { ok: true });
     } finally {
       await harness.dispose();
     }

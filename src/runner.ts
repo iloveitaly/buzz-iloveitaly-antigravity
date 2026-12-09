@@ -38,6 +38,8 @@ import {
 import {
   buildSystemPrompt,
   formatSteerPromptText,
+  shouldQueueDelivery,
+  stripQueuePrefixFromTurnPrompt,
   withReferencedSkills,
 } from "./prompt.ts";
 import type { AntigravityProviderDefaults } from "./provider.ts";
@@ -157,6 +159,7 @@ type QueuedDelivery = {
   readonly resolveDone: (outcome: TurnOutcome) => void;
   cancelled: boolean;
   cleanupAbort: () => void;
+  lastQueuePosition?: number;
 };
 
 type ConversationSlot = {
@@ -229,6 +232,7 @@ export function createHarnessRunner(
           queued.resolveDone({ ok: true, stopped: true });
         }
       }
+      refreshQueuedSteps(slot);
       cleanupSlotIfEmpty(slot);
     }
     await bridgePool.recycle(agentKey);
@@ -279,9 +283,24 @@ export function createHarnessRunner(
     }
   }
 
+  function refreshQueuedSteps(slot: ConversationSlot): void {
+    for (let i = 0; i < slot.queue.length; i++) {
+      const item = slot.queue[i];
+      const position = i + 1;
+      if (!item.cancelled && item.lastQueuePosition !== position) {
+        item.lastQueuePosition = position;
+        item.spec.delivery.step?.(
+          "Queued",
+          position > 1 ? `#${position} in queue` : "waiting for current turn",
+        );
+      }
+    }
+  }
+
   async function drainQueue(slot: ConversationSlot): Promise<void> {
     while (!slot.active && slot.queue.length > 0) {
       const queued = slot.queue.shift()!;
+      refreshQueuedSteps(slot);
       queued.cleanupAbort();
       if (
         queued.cancelled ||
@@ -375,6 +394,9 @@ export function createHarnessRunner(
     };
 
     slot.active = activeTurn;
+    if (alreadyAcknowledged) {
+      delivery.step?.("Starting");
+    }
     bindings.markActive(delivery.agent.key, conversation.key, {
       channelId: conversation.channel,
       ...(conversation.root ? { root: conversation.root } : {}),
@@ -646,7 +668,10 @@ export function createHarnessRunner(
       }
 
       const prompt = activePrompt!;
-      const initialPromptText = withReferencedSkills(prompt.text, delivery);
+      const initialPromptText = withReferencedSkills(
+        stripQueuePrefixFromTurnPrompt(prompt.text),
+        delivery,
+      );
       let currentDelivery = delivery;
       let currentConversation = conversation;
       let latestCursor = prompt.cursor;
@@ -873,6 +898,8 @@ export function createHarnessRunner(
           actionCorrelated = false;
           mcpTracker.reset();
           activity.resetAssistantText();
+          activity.resetLastStep();
+          steerDelivery.step?.("Steering");
           steerDelivery.accepted?.();
           trackPrompt(client.sessionPrompt(currentSessionId, steerPromptText));
           return "steered";
@@ -1130,9 +1157,11 @@ export function createHarnessRunner(
         return;
       }
 
+      const forceQueue = shouldQueueDelivery(delivery);
       const routeSteerMatches =
         typeof delivery.route === "function" && !deliveryModel && !deliveryEffort;
       const canSteerActive =
+        !forceQueue &&
         active !== undefined &&
         slot.queue.length === 0 &&
         (routeSteerMatches ||
@@ -1178,6 +1207,7 @@ export function createHarnessRunner(
         queued.cancelled = true;
         queued.cleanupAbort();
         queued.resolveDone({ ok: true, stopped: true });
+        refreshQueuedSteps(liveSlot);
         cleanupSlotIfEmpty(liveSlot);
       };
 
@@ -1195,6 +1225,7 @@ export function createHarnessRunner(
       delivery.workingUntil(done);
 
       slot.queue.push(queued);
+      refreshQueuedSteps(slot);
       return;
     }
   }

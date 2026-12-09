@@ -25,6 +25,143 @@ export const STEER_NOTE =
 const EVENT_TAG = "buzz-event";
 const STEER_TAG = "new-message-arrived-while-you-were-working";
 
+const LEADING_MENTIONS_RE =
+  /^(\s*(?:(?:\[@[^\]]+\]\(nostr:[a-z0-9]+\)|nostr:(?:npub|nprofile)1[a-z0-9]+|@[\w.-]+)[:,]?\s+)*)/iu;
+const QUEUE_COMMAND_RE = /^\/(?:queue|q)(?=\s)([\s\S]*)$/i;
+const LEGACY_EVENT_REQUEST_RE = /^(\{[^\n]*\})\nRequest: ("[^\n]*")$/;
+
+export type ParsedQueuePrefix = Readonly<{
+  queued: boolean;
+  stripped: string;
+}>;
+
+function quotedJson(value: unknown): string {
+  return JSON.stringify(value)
+    .replaceAll("<", "\\u003c")
+    .replaceAll(">", "\\u003e");
+}
+
+/**
+ * Detects a leading `/queue` or `/q` command (at the start of the message or
+ * immediately after leading Buzz mentions) and returns the message with only
+ * the command token removed. Bare `/q` or `/queue` with no body is ignored.
+ */
+export function parseQueuePrefix(content: string): ParsedQueuePrefix {
+  const mentionMatch = LEADING_MENTIONS_RE.exec(content);
+  const leading = mentionMatch?.[1] ?? "";
+  const rest = content.slice(leading.length);
+  const cmdMatch = QUEUE_COMMAND_RE.exec(rest);
+  if (!cmdMatch) {
+    return { queued: false, stripped: content };
+  }
+
+  const afterCmd = cmdMatch[1] ?? "";
+  const body = afterCmd.trimStart();
+  if (body.length === 0) {
+    return { queued: false, stripped: content };
+  }
+
+  const prefixMentions = leading.trim();
+  if (!prefixMentions) {
+    return { queued: true, stripped: body };
+  }
+  const sep = /^\r?\n/.test(afterCmd) ? "\n" : " ";
+  return { queued: true, stripped: `${prefixMentions}${sep}${body}` };
+}
+
+export function shouldQueueDelivery(
+  delivery: Delivery<AntigravityConfig>,
+): boolean {
+  if (delivery.trigger.type !== "mention") return false;
+  return parseQueuePrefix(delivery.trigger.event.content).queued;
+}
+
+function findSingleEventSection(
+  turnText: string,
+): Readonly<{ bodyStart: number; bodyEnd: number }> | undefined {
+  const startRe = /(?:^|\n)<buzz-event>\n/g;
+  const endRe = /\n<\/buzz-event>(?=\n|$)/g;
+  const starts: Array<{ bodyStart: number }> = [];
+  let match: RegExpExecArray | null;
+  while ((match = startRe.exec(turnText)) !== null) {
+    starts.push({ bodyStart: match.index + match[0].length });
+  }
+  const ends: Array<{ bodyEnd: number }> = [];
+  while ((match = endRe.exec(turnText)) !== null) {
+    ends.push({ bodyEnd: match.index });
+  }
+  if (starts.length !== 1 || ends.length !== 1) return undefined;
+  const { bodyStart } = starts[0];
+  const { bodyEnd } = ends[0];
+  if (bodyEnd < bodyStart) return undefined;
+  return { bodyStart, bodyEnd };
+}
+
+/**
+ * Strips a leading `/queue` or `/q` prefix from a turn prompt before sending
+ * it to the agent. Rewrites the JSON `content` inside `<buzz-event>` for
+ * Buzz's XML-framed prompts, or strips directly for plain-text prompts.
+ */
+export function stripQueuePrefixFromTurnPrompt(turnText: string): string {
+  const section = findSingleEventSection(turnText);
+  if (section) {
+    const body = turnText.slice(section.bodyStart, section.bodyEnd);
+    const trimmed = body.trim();
+    const legacyMatch = LEGACY_EVENT_REQUEST_RE.exec(trimmed);
+    if (legacyMatch?.[1] && legacyMatch[2]) {
+      try {
+        const event = JSON.parse(legacyMatch[1]) as unknown;
+        const request = JSON.parse(legacyMatch[2]) as unknown;
+        if (isRecord(event) && typeof request === "string") {
+          const parsedReq = parseQueuePrefix(request);
+          const parsedContent =
+            typeof event.content === "string"
+              ? parseQueuePrefix(event.content)
+              : undefined;
+          if (!parsedReq.queued && !parsedContent?.queued) {
+            return turnText;
+          }
+          const updatedEvent = parsedContent?.queued
+            ? { ...event, content: parsedContent.stripped }
+            : event;
+          const updatedBody = `${quotedJson(updatedEvent)}\nRequest: ${quotedJson(parsedReq.stripped)}`;
+          return (
+            turnText.slice(0, section.bodyStart) +
+            updatedBody +
+            turnText.slice(section.bodyEnd)
+          );
+        }
+      } catch {
+        return turnText;
+      }
+    }
+
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (isRecord(parsed) && typeof parsed.content === "string") {
+        const result = parseQueuePrefix(parsed.content);
+        if (!result.queued) return turnText;
+        const updatedBody = quotedJson({ ...parsed, content: result.stripped });
+        return (
+          turnText.slice(0, section.bodyStart) +
+          updatedBody +
+          turnText.slice(section.bodyEnd)
+        );
+      }
+    } catch {
+      return turnText;
+    }
+    return turnText;
+  }
+
+  // Leave XML-framed non-event prompts (e.g. wakes) untouched.
+  if (/^\s*<[a-z][\w-]*>/i.test(turnText)) {
+    return turnText;
+  }
+
+  return parseQueuePrefix(turnText).stripped;
+}
+
 type ParsedSkillToken = Readonly<{
   kind: "folder" | "skill";
   id: string;

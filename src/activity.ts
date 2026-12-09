@@ -11,6 +11,7 @@ export type TurnActivityTracker = Readonly<{
   handleUpdate(update: Record<string, unknown>): void;
   getAssistantText(): string;
   resetAssistantText(): void;
+  resetLastStep(): void;
   getTitle(): string | undefined;
 }>;
 
@@ -191,6 +192,9 @@ export function createTurnActivityTracker(
     getAssistantText: () => assistantText,
     resetAssistantText: () => {
       assistantText = "";
+    },
+    resetLastStep: () => {
+      lastStepKey = undefined;
     },
     getTitle: () => emittedTitle,
   };
