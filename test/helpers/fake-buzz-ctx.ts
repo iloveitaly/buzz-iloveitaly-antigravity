@@ -67,7 +67,10 @@ export function createFakeReact(): ReactNamespace {
   } as unknown as ReactNamespace;
 }
 
-export function createFakePluginUi(react: ReactNamespace): PluginUi {
+export function createFakePluginUi(
+  react: ReactNamespace,
+  options?: Readonly<{ v14?: boolean }>,
+): PluginUi {
   const mk =
     (name: string) =>
     (props: Record<string, unknown>): ReactElement =>
@@ -80,6 +83,19 @@ export function createFakePluginUi(react: ReactNamespace): PluginUi {
     Switch: mk("PluginUi.Switch"),
     Dialog: mk("PluginUi.Dialog"),
     Menu: mk("PluginUi.Menu"),
+    ...(options?.v14
+      ? {
+          menuItemKinds: true as const,
+          Badge: mk("PluginUi.Badge"),
+          Select: mk("PluginUi.Select"),
+          SettingsGroup: mk("PluginUi.SettingsGroup"),
+          PreferenceRow: mk("PluginUi.PreferenceRow"),
+          SwitchPreferenceRow: mk("PluginUi.SwitchPreferenceRow"),
+          EmptyState: mk("PluginUi.EmptyState"),
+          LoadingRegion: mk("PluginUi.LoadingRegion"),
+          RelativeTime: mk("PluginUi.RelativeTime"),
+        }
+      : {}),
   };
 }
 
@@ -121,13 +137,19 @@ export type FakeBuzzContextOptions = {
     spawn?: boolean;
     serveMcp?: boolean;
     readFile?: boolean;
+    listFiles?: boolean;
     resolveDirectory?: boolean;
     ui?: boolean;
+    ui14?: boolean;
     transcriptUi?: boolean;
     subviewUi?: boolean;
     saveButtonUi?: boolean;
     conversation?: boolean;
   };
+  onListFiles?: (
+    dir: string,
+    options: Readonly<{ suffix: string }>,
+  ) => Promise<readonly Readonly<{ path: string; mtimeMs: number }>[]> | readonly Readonly<{ path: string; mtimeMs: number }>[];
   homeDir?: string;
   agents?: readonly Agent[];
   files?: Record<string, string | Uint8Array>;
@@ -181,8 +203,10 @@ export function createFakeBuzzContext(options: FakeBuzzContextOptions = {}): Fak
     spawn: options.capabilities?.spawn ?? isDesktop,
     serveMcp: options.capabilities?.serveMcp ?? isDesktop,
     readFile: options.capabilities?.readFile ?? isDesktop,
+    listFiles: options.capabilities?.listFiles ?? Boolean(options.onListFiles),
     resolveDirectory: options.capabilities?.resolveDirectory ?? isDesktop,
     ui: options.capabilities?.ui ?? true,
+    ui14: options.capabilities?.ui14 ?? false,
     transcriptUi: options.capabilities?.transcriptUi ?? true,
     subviewUi: options.capabilities?.subviewUi ?? false,
     saveButtonUi: options.capabilities?.saveButtonUi ?? false,
@@ -318,6 +342,22 @@ export function createFakeBuzzContext(options: FakeBuzzContextOptions = {}): Fak
     };
   }
 
+  if (caps.listFiles) {
+    host.listFiles = async (dir, listOptions) => {
+      if (options.onListFiles) {
+        return await options.onListFiles(dir, listOptions);
+      }
+      const prefix = `${dir.replace(/\/$/, "")}/`;
+      const out: Array<{ path: string; mtimeMs: number }> = [];
+      for (const filePath of files.keys()) {
+        if (filePath.startsWith(prefix) && filePath.endsWith(listOptions.suffix)) {
+          out.push({ path: filePath, mtimeMs: Date.now() });
+        }
+      }
+      return out;
+    };
+  }
+
   if (caps.resolveDirectory) {
     host.resolveDirectory = async (dirPath, resolveOptions) => {
       resolveDirectoryCalls.push({ path: dirPath, options: resolveOptions });
@@ -344,7 +384,7 @@ export function createFakeBuzzContext(options: FakeBuzzContextOptions = {}): Fak
       : options.uiOverride !== undefined
         ? (options.uiOverride as PluginUi)
         : caps.ui
-          ? createFakePluginUi(react)
+          ? createFakePluginUi(react, { v14: caps.ui14 })
           : undefined;
 
   const defaultMcpHandler: McpHandler = async (message) => {
@@ -489,7 +529,7 @@ export function createFakeBuzzContext(options: FakeBuzzContextOptions = {}): Fak
   ): OpenTranscriptResult<T> => {
     const runtimeReact = ctx.react;
     const place = conversation
-      ? `${conversation.channelId}/${conversation.rootId ?? ""}`
+      ? `${conversation.invocation ? "invocation:" : ""}${conversation.channelId}/${conversation.rootId ?? ""}`
       : "";
     const [shown, setShown] = runtimeReact.useState<
       { place: string; row: T; initial?: true } | undefined

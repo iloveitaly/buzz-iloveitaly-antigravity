@@ -373,7 +373,7 @@ function visitTree(node: unknown, fn: (n: RenderedNode) => void): void {
     for (const child of rendered.children) {
       visitTree(child, fn);
     }
-    for (const key of ["label", "description", "error", "actions", "settingsContent"]) {
+    for (const key of ["label", "description", "error", "actions", "title", "subtitle", "trailing", "action"]) {
       const val = rendered.props[key];
       if (val && typeof val === "object") {
         visitTree(val, fn);
@@ -389,7 +389,7 @@ export function extractText(node: unknown): string {
   if (typeof node === "object" && (node as { $$type?: unknown }).$$type === "rendered-node") {
     const rendered = node as RenderedNode;
     const parts: string[] = [];
-    for (const key of ["label", "description", "error", "title"]) {
+    for (const key of ["label", "description", "error", "title", "subtitle"]) {
       const val = rendered.props[key];
       if (val !== undefined && val !== null) {
         const t = extractText(val);

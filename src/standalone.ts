@@ -1,8 +1,10 @@
 import type { Context, StandaloneTurn, TurnResult } from "@buzz/author";
 import {
   applySessionConfigOptions,
+  AUTH_REQUIRED_GUIDANCE,
   callWithMetaFallback,
   CANCEL_GRACE_TIMEOUT_MS,
+  isAuthRequiredError,
   type AcpBridgePool,
   type FrontProcessLease,
 } from "./acp-bridge.ts";
@@ -357,7 +359,12 @@ export async function executeStandaloneTurn(
       return { ok: true };
     }
     outcome = "error";
-    errorMessage = err instanceof Error ? err.message : String(err);
+    if (isAuthRequiredError(err)) {
+      void bridgePool.recycle(delivery.agent.key);
+      errorMessage = AUTH_REQUIRED_GUIDANCE;
+    } else {
+      errorMessage = err instanceof Error ? err.message : String(err);
+    }
     return { ok: false, error: errorMessage };
   } finally {
     if (cancelGraceTimer) {

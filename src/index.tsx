@@ -89,6 +89,7 @@ export function apply(ctx: Context): void {
       "Local Google Antigravity (agy acp) coding agent tied to a per-agent workspace directory and custom AGENTS.md.",
     icon: AntigravityIcon,
     supportsGuardedWake: true,
+    conversationAddsAttention: true,
     resumes: true,
     invocationRouting: true,
     conversationFolders: true,

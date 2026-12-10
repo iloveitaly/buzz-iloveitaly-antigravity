@@ -1276,4 +1276,119 @@ describe("Antigravity Create, Settings, AGENTS.md status & Sandbox UI via apply(
       await harness.dispose();
     }
   });
+
+  it("uses Buzz 1.0.14 PluginUi controls (Select with grouped families, SettingsGroup, SwitchPreferenceRow, EmptyState, Menu with menuItemKinds)", async () => {
+    const plugin = await loadPlugin();
+    const fakeReact = createStatefulFakeReact();
+    let authed = false;
+
+    const harness = createFakeBuzzContext({
+      react: fakeReact.react,
+      capabilities: { ui14: true },
+      commands: { "agy-version": "1.5.18\n" },
+      onSpawn: () => ({
+        handlers: {
+          "session/new": () => {
+            if (!authed) {
+              throw new FakeRpcError(-32000, "Authentication required");
+            }
+            return {
+              sessionId: "ui14-probe",
+              configOptions: [
+                {
+                  id: "model",
+                  category: "model",
+                  currentValue: "gemini-4-neon",
+                  options: [
+                    { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+                    { value: "claude-sonnet-4", name: "Claude Sonnet 4" },
+                  ],
+                },
+                {
+                  id: "thought_level",
+                  category: "thought_level",
+                  currentValue: "high",
+                  options: [
+                    { value: "low", name: "Low" },
+                    { value: "high", name: "High" },
+                  ],
+                },
+              ],
+            };
+          },
+        },
+      }),
+    });
+
+    try {
+      await plugin.apply(harness.ctx);
+      const agentType = harness.getRegisteredType<AntigravityConfig>("antigravity");
+      await agentType.provider!.check();
+
+      // Unready SettingsTab renders EmptyState for readiness banner
+      const SettingsTab = agentType.tabs![0].component as (props: unknown) => unknown;
+      const agent = createFakeAgent(agentType.defaults().config, { key: "agent-ui14" });
+      const settingsMount = fakeReact.mount(SettingsTab, {
+        agent,
+        save: async () => {},
+      });
+      await settingsMount.flush();
+      assert.ok(
+        settingsMount.find((n) => n.type === "PluginUi.EmptyState"),
+        "ReadinessHint must use PluginUi.EmptyState when available",
+      );
+      assert.ok(
+        settingsMount.find((n) => n.type === "PluginUi.SettingsGroup"),
+        "SettingsTab must use PluginUi.SettingsGroup",
+      );
+      assert.ok(
+        settingsMount.find((n) => n.type === "PluginUi.SwitchPreferenceRow"),
+        "SettingsTab must use PluginUi.SwitchPreferenceRow",
+      );
+
+      // Become ready and verify grouped PluginUi.Select + PluginUi.Menu with submenus
+      authed = true;
+      await agentType.provider!.check();
+      await settingsMount.flush();
+
+      const modelSelect = settingsMount.find(
+        (n) => n.type === "PluginUi.Select" && n.props.label === "Model",
+      );
+      assert.ok(modelSelect, "Model picker must use PluginUi.Select");
+      const groups = modelSelect.props.groups as Array<{ label: string }>;
+      assert.ok(Array.isArray(groups) && groups.some((g) => g.label === "Gemini"));
+      assert.ok(groups.some((g) => g.label === "Claude"));
+      settingsMount.unmount();
+
+      let configured = 0;
+      const defaultCtrl = fakeReact.mount(
+        agentType.provider!.DefaultControl as (props: { onConfigure(): void }) => unknown,
+        {
+          onConfigure: () => {
+            configured += 1;
+          },
+        },
+      );
+      await defaultCtrl.flush();
+
+      const menuNode = defaultCtrl.find((n) => n.type === "PluginUi.Menu");
+      assert.ok(menuNode, "ProviderDefaultControl must use PluginUi.Menu when menuItemKinds is true");
+      const items = menuNode.props.items as Array<Record<string, unknown>>;
+      const claudeSub = items.find((i) => i.kind === "submenu" && i.label === "Claude") as
+        | { items: Array<Record<string, unknown>> }
+        | undefined;
+      assert.ok(claudeSub, "Menu must include family submenu");
+      const sonnetEntry = claudeSub.items[0];
+      assert.equal(sonnetEntry.label, "Claude Sonnet 4");
+      const editAction = items.find((i) => i.kind === "action" && i.label === "Edit configuration") as
+        | { onSelect: () => void }
+        | undefined;
+      assert.ok(editAction);
+      editAction.onSelect();
+      assert.equal(configured, 1);
+      defaultCtrl.unmount();
+    } finally {
+      await harness.dispose();
+    }
+  });
 });

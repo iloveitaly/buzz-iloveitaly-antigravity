@@ -12,6 +12,7 @@ const ALLOWED_MANIFEST_KEYS = new Set([
   "id",
   "name",
   "apiVersion",
+  "minBuzzVersion",
   "description",
   "updates",
   "discovery",
@@ -32,6 +33,8 @@ const ALLOWED_HOST_KEYS = new Set([
   "managedFiles",
   "publicImages",
   "publicPages",
+  "webhookGateway",
+  "deviceSettingWrites",
 ]);
 
 describe("Build contract & API v1 manifest", () => {

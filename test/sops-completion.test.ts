@@ -525,4 +525,79 @@ describe("Agent-specific sops/ Markdown autocomplete", () => {
       await harness.dispose();
     }
   });
+
+  it("prefers native host.listFiles (depth <= 4, no subprocess) with list-sops fallback and declares endKeys: []", async () => {
+    const plugin = await loadPlugin();
+    const fakeReact = createStatefulFakeReact();
+
+    const agentA = createFakeAgent<AntigravityConfig>(
+      {
+        model: "",
+        effort: "",
+        instructions: "",
+        workspace: "/work/native-list",
+        scope: "thread",
+        sandbox: false,
+        minimalPrompt: false,
+        includeDefaultCustomizations: true,
+      },
+      {
+        key: "agent-native-list",
+        pubkey: "c".repeat(64),
+        name: "Native",
+      },
+    ) as Agent;
+
+    const harness = createFakeBuzzContext({
+      react: fakeReact.react,
+      agents: [agentA],
+      capabilities: { listFiles: true },
+      existingDirs: ["/work/native-list", "/work/native-list/sops"],
+      files: {
+        "/work/native-list/sops/release.md": "# Release Runbook\n",
+        "/work/native-list/sops/a/b/c/d/too-deep.md": "# Ignored Deep File\n",
+      },
+    });
+
+    try {
+      await plugin.apply(harness.ctx);
+      const completion = harness.registeredCompletions[0];
+      assert.deepEqual(completion.endKeys, []);
+
+      const CompletionComp = completion.component as (
+        props: ComposerCompletionProps,
+      ) => unknown;
+      const session: ComposerSession = { scope: "wss://relay.example.test" };
+      const text = "@Native sops/";
+      const query = completion.match(
+        { revision: 1, text, start: text.length, end: text.length },
+        { session, scope: "wss://relay.example.test", channelId: "chan-1" },
+      )!;
+
+      let published: CompletionResult | undefined;
+      const mounted = fakeReact.mount(CompletionComp, {
+        session,
+        scope: "wss://relay.example.test",
+        channelId: "chan-1",
+        observation: { revision: 1, text, start: text.length, end: text.length },
+        query,
+        publish: (res: CompletionResult) => {
+          published = res;
+          return () => {};
+        },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      await mounted.flush();
+
+      assert.equal(harness.spawns.length, 0, "must not spawn list-sops when host.listFiles succeeds");
+      assert.deepEqual(
+        published?.items.map((item) => item.label),
+        ["sops/release.md"],
+        "must include shallow .md files and enforce depth <= 4",
+      );
+      mounted.unmount();
+    } finally {
+      await harness.dispose();
+    }
+  });
 });

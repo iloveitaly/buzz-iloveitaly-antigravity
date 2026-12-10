@@ -135,6 +135,38 @@ function buildSopsDirPath(workspace: string): string {
   return trimmed ? `${trimmed}/sops` : "sops";
 }
 
+const MAX_SOP_DEPTH = 4;
+
+/**
+ * Normalizes `host.listFiles` results relative to `resolvedSopsDir` into sorted,
+ * deduplicated `.md` paths bounded to `MAX_SOP_DEPTH`.
+ */
+export function normalizeListedSopPaths(
+  resolvedSopsDir: string,
+  listed: readonly Readonly<{ path: string }>[],
+): string[] {
+  const base = resolvedSopsDir.replace(/\\/g, "/").replace(/\/+$/, "");
+  const prefix = base ? `${base}/` : "";
+  const relativeLines: string[] = [];
+
+  for (const entry of listed) {
+    const full = entry.path.replace(/\\/g, "/");
+    let rel: string;
+    if (prefix && full.startsWith(prefix)) {
+      rel = full.slice(prefix.length);
+    } else if (!full.startsWith("/")) {
+      rel = full;
+    } else {
+      continue;
+    }
+    const segments = rel.split("/").filter((s) => s.length > 0 && s !== ".");
+    if (segments.length === 0 || segments.length > MAX_SOP_DEPTH) continue;
+    relativeLines.push(segments.join("/"));
+  }
+
+  return parseSopFileList(relativeLines.join("\n"));
+}
+
 export async function listWorkspaceSops(
   host: Host | undefined,
   workspace: string,
@@ -143,10 +175,9 @@ export async function listWorkspaceSops(
   if (!isValidWorkspace(workspace)) {
     return { exists: false, items: [] };
   }
-  if (
-    typeof host?.resolveDirectory !== "function" ||
-    typeof host?.spawn !== "function"
-  ) {
+  const hasListFiles = typeof host?.listFiles === "function";
+  const hasSpawn = typeof host?.spawn === "function";
+  if (typeof host?.resolveDirectory !== "function" || (!hasListFiles && !hasSpawn)) {
     return { exists: false, items: [] };
   }
 
@@ -159,32 +190,47 @@ export async function listWorkspaceSops(
     return { exists: false, items: [] };
   }
 
-  let stdout = "";
-  let timeout: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const proc = await host.spawn("list-sops", {
-      cwd: resolvedSopsDir,
-      onStdout: (chunk) => {
-        stdout += chunk;
-      },
-      onStderr: () => {},
-    });
-    const killPromise = new Promise<null>((resolve) => {
-      timeout = setTimeout(() => {
-        void proc.kill();
-        resolve(null);
-      }, LIST_SOPS_TIMEOUT_MS);
-    });
-    await Promise.race([proc.exited, killPromise]);
-  } catch {
-    return { exists: true, items: [] };
-  } finally {
-    if (timeout !== undefined) {
-      clearTimeout(timeout);
+  let paths: string[] = [];
+
+  if (hasListFiles) {
+    try {
+      const listed = await host.listFiles!(resolvedSopsDir, { suffix: ".md" });
+      paths = normalizeListedSopPaths(resolvedSopsDir, listed);
+    } catch {
+      paths = [];
     }
   }
 
-  const paths = parseSopFileList(stdout);
+  // Fall back to `find -L` when host.listFiles is unavailable, fails, or finds
+  // nothing (preserving symlinked sops/ entries).
+  if (paths.length === 0 && hasSpawn) {
+    let stdout = "";
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const proc = await host.spawn!("list-sops", {
+        cwd: resolvedSopsDir,
+        onStdout: (chunk) => {
+          stdout += chunk;
+        },
+        onStderr: () => {},
+      });
+      const killPromise = new Promise<null>((resolve) => {
+        timeout = setTimeout(() => {
+          void proc.kill();
+          resolve(null);
+        }, LIST_SOPS_TIMEOUT_MS);
+      });
+      await Promise.race([proc.exited, killPromise]);
+      paths = parseSopFileList(stdout);
+    } catch {
+      return { exists: true, items: [] };
+    } finally {
+      if (timeout !== undefined) {
+        clearTimeout(timeout);
+      }
+    }
+  }
+
   if (paths.length === 0) {
     return { exists: true, items: [] };
   }
@@ -532,6 +578,7 @@ export function registerSopsCompletion(ctx: Context): SopsCompletionRuntime {
   conversation.registerCompletion({
     id: "antigravity-sops",
     title: "SOPs",
+    endKeys: [],
     match: ({ text, start, end }) => (start === end ? sopsQuery(text, start) : null),
     component: SopCompletion,
   });

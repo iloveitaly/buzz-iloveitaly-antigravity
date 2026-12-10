@@ -20,6 +20,7 @@ describe("Antigravity Harness registration via apply(ctx)", () => {
     assert.equal(agentType.title, "Antigravity");
     assert.equal(agentType.resumes, true);
     assert.equal(agentType.supportsGuardedWake, true);
+    assert.equal(agentType.conversationAddsAttention, true);
     assert.equal(agentType.invocationRouting, true);
     assert.equal(agentType.conversationFolders, true);
     assert.equal(agentType.conversationSections, true);

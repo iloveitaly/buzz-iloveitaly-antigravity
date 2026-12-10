@@ -1232,4 +1232,99 @@ describe("Live Activity Transcript Recording & Viewer", () => {
 
     for (const cleanup of effectCleanups) cleanup?.();
   });
+
+  it("isolates invocation subthreads in Activity, forwards openConversation to TranscriptPanel, and uses Buzz 1.0.14 PluginUi controls", async () => {
+    const plugin = await loadPlugin();
+    const fakeReact = (await import("./helpers/fake-react-renderer.ts")).createStatefulFakeReact();
+    const opened: Array<{ channelId: string; threadRootId?: string }> = [];
+
+    const harness = createFakeBuzzContext({
+      react: fakeReact.react,
+      capabilities: { subviewUi: true, ui14: true },
+      onSpawn: () => ({
+        handlers: {
+          "session/prompt": (params, _req, peer) => {
+            const sessionId = String(params.sessionId);
+            peer.emitSessionUpdate(sessionId, {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "Handled turn" },
+            });
+            return { stopReason: "end_turn" };
+          },
+        },
+      }),
+    });
+
+    try {
+      await plugin.apply(harness.ctx);
+      const agentType = harness.getRegisteredType<AntigravityConfig>("antigravity");
+      const channelScopeCfg: AntigravityConfig = {
+        ...agentType.defaults().config,
+        scope: "channel",
+      };
+
+      // Run a channel-scoped turn in chan-inv (key = "chan-inv")
+      const dChannel = createFakeDelivery(channelScopeCfg, {
+        channelId: "chan-inv",
+        eventId: "evt-chan-inv",
+        content: "Channel turn",
+      });
+      await agentType.run!(dChannel.delivery);
+      await dChannel.workingPromises[0];
+
+      const tab = agentType.tabs!.find((item) => item.role === "activity")!;
+      const ActivityTab = tab.component as (
+        props: AgentViewProps<AntigravityConfig>,
+      ) => unknown;
+      const agent = createFakeAgent(channelScopeCfg);
+      const openConversation = (channelId: string, threadRootId?: string) => {
+        opened.push({ channelId, threadRootId });
+      };
+
+      // Opening with conversation.invocation=true for a subthread without its own session
+      // must NOT fall back to the channel-level session.
+      const mounted = fakeReact.mount<AgentViewProps<AntigravityConfig>>(ActivityTab, {
+        agent,
+        conversation: {
+          channelId: "chan-inv",
+          rootId: "subthread-99",
+          invocation: true,
+        },
+        openConversation,
+        save: async () => {},
+      });
+      await mounted.flush();
+
+      assert.match(mounted.text(), /No Antigravity session here yet/);
+      assert.ok(
+        mounted.find((n) => n.type === "PluginUi.SettingsGroup"),
+        "Activity tab must use Buzz 1.0.14 SettingsGroup when available",
+      );
+      assert.ok(
+        mounted.find((n) => n.type === "PluginUi.PreferenceRow"),
+        "Activity tab must use Buzz 1.0.14 PreferenceRow when available",
+      );
+
+      // Click "View transcript" on the channel row in Recent conversations and verify openConversation is forwarded
+      const viewBtn = mounted.find(
+        (n) =>
+          typeof n.props["aria-label"] === "string" &&
+          n.props["aria-label"].startsWith("View transcript:"),
+      );
+      assert.ok(viewBtn);
+      (viewBtn.props.onClick as () => void)();
+      await mounted.flush();
+
+      const tpNode = mounted.find((n) => n.type === "Buzz.Transcript");
+      assert.ok(tpNode, "Subview must render Buzz.Transcript");
+      assert.equal(
+        tpNode.props.openConversation,
+        openConversation,
+        "TranscriptPanel must receive openConversation prop",
+      );
+      mounted.unmount();
+    } finally {
+      await harness.dispose();
+    }
+  });
 });

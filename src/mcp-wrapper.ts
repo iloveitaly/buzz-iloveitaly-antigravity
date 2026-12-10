@@ -15,10 +15,17 @@ export const ANSWERING_BUZZ_TOOLS: ReadonlySet<string> = new Set([
   "react",
 ]);
 
+export const MESSAGE_POSTING_TOOLS: ReadonlySet<string> = new Set([
+  "send",
+  "reply_in_subthread",
+]);
+
 export type McpToolCallEvent = Readonly<{
   toolName: string;
   succeeded: boolean;
   isAnswering: boolean;
+  isFinal?: boolean;
+  toolCallId?: string;
   postedText?: string;
   sentMessageId?: string;
 }>;
@@ -104,6 +111,16 @@ export function wrapBuzzMcpHandler(
         const succeeded = didToolCallSucceed(response);
         const isAnswering = ANSWERING_BUZZ_TOOLS.has(toolName);
         const args = isRecord(params?.arguments) ? params.arguments : undefined;
+        const meta = isRecord(params?._meta) ? params._meta : undefined;
+        const toolCallId =
+          typeof meta?.["agent-tool-call-request-id"] === "string" &&
+          meta["agent-tool-call-request-id"].trim().length > 0
+            ? meta["agent-tool-call-request-id"].trim()
+            : undefined;
+        const isFinal =
+          succeeded &&
+          MESSAGE_POSTING_TOOLS.has(toolName) &&
+          args?.final === true;
         const postedText =
           typeof args?.text === "string" && args.text.trim().length > 0 ? args.text : undefined;
         const sentMessageId =
@@ -117,6 +134,8 @@ export function wrapBuzzMcpHandler(
           toolName,
           succeeded,
           isAnswering,
+          ...(isFinal ? { isFinal: true } : {}),
+          ...(toolCallId ? { toolCallId } : {}),
           ...(postedText !== undefined ? { postedText } : {}),
           ...(sentMessageId ? { sentMessageId } : {}),
         });

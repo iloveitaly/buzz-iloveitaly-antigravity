@@ -621,4 +621,119 @@ describe("Provider readiness & dynamic model/thinking discovery via apply(ctx)",
       await harness.dispose();
     }
   });
+
+  it("refuses permission prompts during read-only probes and flattens grouped ACP configOptions", async () => {
+    const plugin = await loadPlugin();
+    let probePermissionOutcome: unknown;
+    const setConfigCalls: Array<{ configId: string; value: string }> = [];
+
+    const groupedConfigOptions = [
+      {
+        id: "model",
+        category: "model",
+        currentValue: "gemini-4-neon",
+        options: [
+          {
+            group: "gemini",
+            name: "Gemini",
+            options: [
+              { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+              { value: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen" },
+            ],
+          },
+          {
+            group: "claude",
+            name: "Claude",
+            options: [{ value: "claude-sonnet-4", name: "Claude Sonnet 4" }],
+          },
+        ],
+      },
+      {
+        id: "thought_level",
+        category: "thought_level",
+        currentValue: "high",
+        options: [
+          {
+            group: "levels",
+            options: [
+              { value: "low", name: "Low" },
+              { value: "high", name: "High" },
+            ],
+          },
+        ],
+      },
+    ];
+
+    let spawnCount = 0;
+    const harness = createFakeBuzzContext({
+      commands: { "agy-version": "1.6.0\n" },
+      onSpawn: () => {
+        spawnCount += 1;
+        const isProbe = spawnCount === 1;
+        return {
+          handlers: {
+            "session/new": async (_params, _req, peer) => {
+              if (isProbe) {
+                const resp = (await peer.sendServerRequest("session/request_permission", {
+                  sessionId: "sess-grouped-probe",
+                  options: [
+                    { optionId: "allow_once", kind: "allow_once", name: "Allow once" },
+                    { optionId: "reject_once", kind: "reject_once", name: "Reject" },
+                  ],
+                })) as { result?: { outcome?: unknown } };
+                probePermissionOutcome = resp.result?.outcome;
+              }
+              return {
+                sessionId: isProbe ? "sess-grouped-probe" : "sess-grouped-turn",
+                configOptions: groupedConfigOptions,
+              };
+            },
+            "session/set_config_option": (params) => {
+              setConfigCalls.push({
+                configId: String(params.configId ?? ""),
+                value: String(params.value ?? ""),
+              });
+              return { configOptions: groupedConfigOptions };
+            },
+          },
+        };
+      },
+    });
+
+    try {
+      await plugin.apply(harness.ctx);
+      const agentType = harness.getRegisteredType<AntigravityConfig>("antigravity");
+
+      await agentType.provider!.check();
+      assert.equal(agentType.provider!.snapshot().readiness, "ready");
+      assert.deepEqual(
+        probePermissionOutcome,
+        { outcome: "cancelled" },
+        "Read-only readiness probe must refuse session/request_permission",
+      );
+
+      const models = await agentType.models!(createFakeAgent(agentType.defaults().config));
+      assert.deepEqual(
+        models.models.map((m) => m.id),
+        ["gemini-4-neon", "gemini-4-hydrogen", "claude-sonnet-4"],
+      );
+
+      const turn = createFakeDelivery(
+        { ...agentType.defaults().config, model: "claude-sonnet-4", effort: "low" },
+        { eventId: "evt-grouped-1", content: "Use grouped model" },
+      );
+      await agentType.run!(turn.delivery);
+      assert.deepEqual(await turn.workingPromises[0], { ok: true });
+      assert.ok(
+        setConfigCalls.some((c) => c.configId === "model" && c.value === "claude-sonnet-4"),
+        "Grouped configOptions model must be applied via session/set_config_option",
+      );
+      assert.ok(
+        setConfigCalls.some((c) => c.configId === "thought_level" && c.value === "low"),
+        "Grouped configOptions thought_level must be applied via session/set_config_option",
+      );
+    } finally {
+      await harness.dispose();
+    }
+  });
 });

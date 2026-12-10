@@ -13,6 +13,9 @@ import type {
   PluginButtonProps,
   PluginFieldProps,
   PluginInputProps,
+  PluginMenuItem,
+  PluginSelectOption,
+  PluginSwitchPreferenceRowProps,
   PluginSwitchProps,
   PluginUi,
   ReactNode,
@@ -641,23 +644,101 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
     );
   }
 
+  type UiSelectGroup = Readonly<{
+    label: string;
+    separator?: boolean;
+    options: readonly PluginSelectOption[];
+  }>;
+
+  function UiSettingsGroup({
+    layout = "form",
+    children,
+  }: Readonly<{
+    layout?: "rows" | "form" | "cards";
+    children?: ReactNode;
+  }>) {
+    const ui = readPluginUi(ctx);
+    if (typeof ui?.SettingsGroup === "function") {
+      return <ui.SettingsGroup layout={layout}>{children}</ui.SettingsGroup>;
+    }
+    return (
+      <div className="buzz-settings-group" data-layout={layout}>
+        {children}
+      </div>
+    );
+  }
+
+  function UiSwitchPreferenceRow(props: PluginSwitchPreferenceRowProps) {
+    const ui = readPluginUi(ctx);
+    if (typeof ui?.SwitchPreferenceRow === "function") {
+      return <ui.SwitchPreferenceRow {...props} />;
+    }
+    return (
+      <div className="buzz-preference-row">
+        <div className="buzz-preference-row-content">
+          <span className="buzz-preference-row-label">{props.label}</span>
+          {props.description ? (
+            <span className="buzz-preference-row-description">
+              {props.description}
+            </span>
+          ) : null}
+        </div>
+        <div className="buzz-preference-row-trailing">
+          <UiSwitch
+            id={props.id}
+            name={props.name}
+            aria-label={props["aria-label"] ?? props.label}
+            checked={props.checked}
+            disabled={props.disabled}
+            onCheckedChange={props.onCheckedChange}
+          />
+        </div>
+      </div>
+    );
+  }
+
   function UiSelect({
     ariaLabel,
+    label,
+    description,
+    error,
     value,
     disabled,
     variant = "field",
+    options,
+    groups,
     onChange,
-    children,
   }: Readonly<{
     ariaLabel: string;
+    label?: string;
+    description?: ReactNode;
+    error?: ReactNode;
     value: string;
     disabled?: boolean;
-    variant?: "field" | "compact";
+    variant?: "field" | "preference" | "compact";
+    options?: readonly PluginSelectOption[];
+    groups?: readonly UiSelectGroup[];
     onChange: (nextValue: string) => void;
-    children: ReactNode;
   }>) {
+    const ui = readPluginUi(ctx);
+    const resolvedLabel = label ?? ariaLabel;
+    if (typeof ui?.Select === "function") {
+      return (
+        <ui.Select
+          label={resolvedLabel}
+          value={value}
+          onValueChange={onChange}
+          {...(groups ? { groups } : { options })}
+          variant={variant}
+          description={description}
+          error={error}
+          disabled={disabled}
+        />
+      );
+    }
+
     const compact = variant === "compact";
-    return (
+    const selectControl = (
       <div
         style={{
           position: "relative",
@@ -669,7 +750,7 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
       >
         <select
           className="buzz-select"
-          aria-label={ariaLabel}
+          aria-label={resolvedLabel}
           value={value}
           disabled={disabled}
           onChange={(event: { target: { value: string } }) => {
@@ -697,11 +778,43 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
             colorScheme: "dark light",
           }}
         >
-          {children}
+          {groups
+            ? groups.map((group, groupIdx) =>
+                group.label ? (
+                  <optgroup key={`${group.label}-${groupIdx}`} label={group.label}>
+                    {group.options.map((opt) => (
+                      <option key={opt.value} value={opt.value} disabled={opt.disabled}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </optgroup>
+                ) : (
+                  group.options.map((opt) => (
+                    <option key={opt.value} value={opt.value} disabled={opt.disabled}>
+                      {opt.label}
+                    </option>
+                  ))
+                ),
+              )
+            : (options ?? []).map((opt) => (
+                <option key={opt.value} value={opt.value} disabled={opt.disabled}>
+                  {opt.label}
+                </option>
+              ))}
         </select>
         <ChevronDown />
       </div>
     );
+
+    if (variant === "field" && label) {
+      return (
+        <UiField label={label} description={description} error={error}>
+          {selectControl}
+        </UiField>
+      );
+    }
+
+    return selectControl;
   }
 
   function ReadinessHint({
@@ -753,6 +866,38 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
       );
     }
 
+    const actions =
+      snap.readiness === "attention" ? (
+        <div style={{ display: "flex", gap: "var(--space-2, 8px)", flexWrap: "wrap" }}>
+          {openSettings ? (
+            <UiButton variant="subtle" size="sm" onClick={openSettings}>
+              Antigravity setup
+            </UiButton>
+          ) : null}
+          <UiButton
+            variant="ghost"
+            size="sm"
+            onClick={() => {
+              void provider.check();
+            }}
+          >
+            Recheck
+          </UiButton>
+        </div>
+      ) : undefined;
+
+    const ui = readPluginUi(ctx);
+    if (typeof ui?.EmptyState === "function") {
+      return (
+        <ui.EmptyState
+          title={title}
+          description={description}
+          action={actions}
+          level={4}
+        />
+      );
+    }
+
     return (
       <div
         role="status"
@@ -772,24 +917,7 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
         >
           {description}
         </p>
-        {snap.readiness === "attention" ? (
-          <div style={{ display: "flex", gap: "var(--space-2, 8px)", flexWrap: "wrap" }}>
-            {openSettings ? (
-              <UiButton variant="subtle" size="sm" onClick={openSettings}>
-                Antigravity setup
-              </UiButton>
-            ) : null}
-            <UiButton
-              variant="ghost"
-              size="sm"
-              onClick={() => {
-                void provider.check();
-              }}
-            >
-              Recheck
-            </UiButton>
-          </div>
-        ) : null}
+        {actions ?? null}
       </div>
     );
   }
@@ -799,6 +927,7 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
     loading,
     value,
     disabled,
+    label,
     variant = "field",
     onSelect,
   }: Readonly<{
@@ -806,6 +935,7 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
     loading: boolean;
     value: string;
     disabled?: boolean;
+    label?: string;
     variant?: "field" | "compact";
     onSelect: (nextModelId: string) => void;
   }>) {
@@ -819,22 +949,37 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
     const hasCustomValue =
       trimmed.length > 0 && !catalog.models.some((m) => m.id === trimmed);
 
+    const leadingOptions: PluginSelectOption[] = [
+      { value: "", label: defaultLabel },
+      ...(hasCustomValue ? [{ value: trimmed, label: trimmed }] : []),
+    ];
+    const families = groupModelsByFamily(catalog.models);
+    const useGroups = families.length > 1;
+    const groups: readonly UiSelectGroup[] | undefined = useGroups
+      ? [
+          { label: "", options: leadingOptions },
+          ...families.map(([familyName, familyModels]) => ({
+            label: familyName,
+            separator: true,
+            options: familyModels.map((m) => ({ value: m.id, label: m.label })),
+          })),
+        ]
+      : undefined;
+    const flatOptions: readonly PluginSelectOption[] = [
+      ...leadingOptions,
+      ...catalog.models.map((m) => ({ value: m.id, label: m.label })),
+    ];
+
     return (
       <UiSelect
-        ariaLabel="Model"
+        ariaLabel={label ?? "Model"}
+        label={label}
         value={trimmed}
         disabled={disabled}
         variant={variant}
+        {...(groups ? { groups } : { options: flatOptions })}
         onChange={onSelect}
-      >
-        <option value="">{defaultLabel}</option>
-        {hasCustomValue ? <option value={trimmed}>{trimmed}</option> : null}
-        {catalog.models.map((m) => (
-          <option key={m.id} value={m.id}>
-            {m.label}
-          </option>
-        ))}
-      </UiSelect>
+      />
     );
   }
 
@@ -843,6 +988,7 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
     selectedModelId,
     value,
     disabled,
+    label,
     variant = "field",
     onSelect,
   }: Readonly<{
@@ -850,6 +996,7 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
     selectedModelId: string;
     value: string;
     disabled?: boolean;
+    label?: string;
     variant?: "field" | "compact";
     onSelect: (nextEffortId: string) => void;
   }>) {
@@ -872,21 +1019,21 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
           ? `${defaultEffort.label} · Default`
           : "Automatic";
 
+    const options: readonly PluginSelectOption[] = [
+      { value: "", label: defaultLabel },
+      ...efforts.map((effort) => ({ value: effort.id, label: effort.label })),
+    ];
+
     return (
       <UiSelect
-        ariaLabel="Thinking level"
+        ariaLabel={label ?? "Thinking level"}
+        label={label}
         value={effectiveValue}
         disabled={Boolean(disabled || routeSelected || efforts.length === 0)}
         variant={variant}
+        options={options}
         onChange={onSelect}
-      >
-        <option value="">{defaultLabel}</option>
-        {efforts.map((effort) => (
-          <option key={effort.id} value={effort.id}>
-            {effort.label}
-          </option>
-        ))}
-      </UiSelect>
+      />
     );
   }
 
@@ -1025,74 +1172,49 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
           />
         </UiField>
 
-        <div className="buzz-preference-row">
-          <div className="buzz-preference-row-content">
-            <span className="buzz-preference-row-label">Minimal Buzz prompt</span>
-            <span className="buzz-preference-row-description">
-              {MINIMAL_PROMPT_DESCRIPTION}
-            </span>
-          </div>
-          <div className="buzz-preference-row-trailing">
-            <UiSwitch
-              name="minimal-prompt"
-              aria-label="Minimal Buzz prompt"
-              checked={config.minimalPrompt}
-              disabled={props.disabled}
-              onCheckedChange={(checked) => {
-                props.onChange({
-                  ...config,
-                  minimalPrompt: checked,
-                });
-              }}
-            />
-          </div>
-        </div>
+        <UiSettingsGroup layout="rows">
+          <UiSwitchPreferenceRow
+            name="minimal-prompt"
+            label="Minimal Buzz prompt"
+            description={MINIMAL_PROMPT_DESCRIPTION}
+            checked={config.minimalPrompt}
+            disabled={props.disabled}
+            onCheckedChange={(checked) => {
+              props.onChange({
+                ...config,
+                minimalPrompt: checked,
+              });
+            }}
+          />
 
-        <div className="buzz-preference-row">
-          <div className="buzz-preference-row-content">
-            <span className="buzz-preference-row-label">Skip default agy customizations</span>
-            <span className="buzz-preference-row-description">
-              {SKIP_DEFAULT_CUSTOMIZATIONS_DESCRIPTION}
-            </span>
-          </div>
-          <div className="buzz-preference-row-trailing">
-            <UiSwitch
-              name="skip-default-customizations"
-              aria-label="Skip default agy customizations"
-              checked={!config.includeDefaultCustomizations}
-              disabled={props.disabled}
-              onCheckedChange={(checked) => {
-                props.onChange({
-                  ...config,
-                  includeDefaultCustomizations: !checked,
-                });
-              }}
-            />
-          </div>
-        </div>
+          <UiSwitchPreferenceRow
+            name="skip-default-customizations"
+            label="Skip default agy customizations"
+            description={SKIP_DEFAULT_CUSTOMIZATIONS_DESCRIPTION}
+            checked={!config.includeDefaultCustomizations}
+            disabled={props.disabled}
+            onCheckedChange={(checked) => {
+              props.onChange({
+                ...config,
+                includeDefaultCustomizations: !checked,
+              });
+            }}
+          />
 
-        <div className="buzz-preference-row">
-          <div className="buzz-preference-row-content">
-            <span className="buzz-preference-row-label">Sandbox (--sandbox)</span>
-            <span className="buzz-preference-row-description">
-              {SANDBOX_DESCRIPTION}
-            </span>
-          </div>
-          <div className="buzz-preference-row-trailing">
-            <UiSwitch
-              name="sandbox"
-              aria-label="Sandbox (--sandbox)"
-              checked={config.sandbox}
-              disabled={props.disabled}
-              onCheckedChange={(checked) => {
-                props.onChange({
-                  ...config,
-                  sandbox: checked,
-                });
-              }}
-            />
-          </div>
-        </div>
+          <UiSwitchPreferenceRow
+            name="sandbox"
+            label="Sandbox (--sandbox)"
+            description={SANDBOX_DESCRIPTION}
+            checked={config.sandbox}
+            disabled={props.disabled}
+            onCheckedChange={(checked) => {
+              props.onChange({
+                ...config,
+                sandbox: checked,
+              });
+            }}
+          />
+        </UiSettingsGroup>
 
         <UiField label="Instructions" optional>
           <textarea
@@ -1116,7 +1238,7 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
   }
 
   function SettingsTab(props: AgentViewProps<AntigravityConfig>) {
-    const { agent, save, settingsHost, settingsSection, settingsContent } = props;
+    const { agent, save, settingsHost, settingsSection } = props;
     const savedConfig = normalizeConfig(agent.config);
     const snap = useProviderSnapshot({ skipAutoCheck: Boolean(agent.protection) });
 
@@ -1305,37 +1427,35 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
         )}
 
         {showIdentity ? (
-          <div className="buzz-settings-group" data-layout="form">
+          <UiSettingsGroup layout="form">
             {settingsHost?.typeControl ? settingsHost.typeControl(dirty) : null}
 
-            <UiField label="Model">
-              <ModelSelect
-                catalog={catalog}
-                loading={modelsLoading}
-                value={draft.model}
-                disabled={saving}
-                onSelect={(nextModelId) => {
-                  const nextEffort = resolveEffortAfterModelChange(
-                    catalog,
-                    nextModelId,
-                    draft.effort,
-                  );
-                  updateDraft({ model: nextModelId, effort: nextEffort });
-                }}
-              />
-            </UiField>
+            <ModelSelect
+              label="Model"
+              catalog={catalog}
+              loading={modelsLoading}
+              value={draft.model}
+              disabled={saving}
+              onSelect={(nextModelId) => {
+                const nextEffort = resolveEffortAfterModelChange(
+                  catalog,
+                  nextModelId,
+                  draft.effort,
+                );
+                updateDraft({ model: nextModelId, effort: nextEffort });
+              }}
+            />
 
-            <UiField label="Thinking">
-              <ThinkingSelect
-                catalog={catalog}
-                selectedModelId={draft.model}
-                value={draft.effort}
-                disabled={saving}
-                onSelect={(nextEffortId) => {
-                  updateDraft({ effort: nextEffortId });
-                }}
-              />
-            </UiField>
+            <ThinkingSelect
+              label="Thinking"
+              catalog={catalog}
+              selectedModelId={draft.model}
+              value={draft.effort}
+              disabled={saving}
+              onSelect={(nextEffortId) => {
+                updateDraft({ effort: nextEffortId });
+              }}
+            />
 
             <UiField
               label="Instructions"
@@ -1355,11 +1475,11 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
                 }}
               />
             </UiField>
-          </div>
+          </UiSettingsGroup>
         ) : null}
 
         {showRuntime ? (
-          <div className="buzz-settings-group" data-layout="form">
+          <UiSettingsGroup layout="form">
             <UiField
               label="Workspace directory (pwd)"
               description="Local working directory for agy acp (absolute path or ~/...). Changing it starts fresh sessions tied to that directory's AGENTS.md."
@@ -1382,83 +1502,54 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
               />
             </UiField>
 
-            <UiField
+            <UiSelect
+              ariaLabel="Session scope"
               label="Session scope"
               description="Determines whether each thread or each channel keeps its own Antigravity ACP session."
-            >
-              <UiSelect
-                ariaLabel="Session scope"
-                value={draft.scope}
-                disabled={saving}
-                onChange={(value) => {
-                  const scope: HarnessScope = value === "channel" ? "channel" : "thread";
-                  updateDraft({ scope });
-                }}
-              >
-                <option value="thread">One session per thread</option>
-                <option value="channel">One session per channel</option>
-              </UiSelect>
-            </UiField>
+              value={draft.scope}
+              disabled={saving}
+              options={[
+                { value: "thread", label: "One session per thread" },
+                { value: "channel", label: "One session per channel" },
+              ]}
+              onChange={(value) => {
+                const scope: HarnessScope = value === "channel" ? "channel" : "thread";
+                updateDraft({ scope });
+              }}
+            />
 
-            <div className="buzz-preference-row">
-              <div className="buzz-preference-row-content">
-                <span className="buzz-preference-row-label">Minimal Buzz prompt</span>
-                <span className="buzz-preference-row-description">
-                  {MINIMAL_PROMPT_DESCRIPTION}
-                </span>
-              </div>
-              <div className="buzz-preference-row-trailing">
-                <UiSwitch
-                  name="minimal-prompt"
-                  aria-label="Minimal Buzz prompt"
-                  checked={draft.minimalPrompt}
-                  disabled={saving}
-                  onCheckedChange={(checked) => {
-                    updateDraft({ minimalPrompt: checked });
-                  }}
-                />
-              </div>
-            </div>
+            <UiSwitchPreferenceRow
+              name="minimal-prompt"
+              label="Minimal Buzz prompt"
+              description={MINIMAL_PROMPT_DESCRIPTION}
+              checked={draft.minimalPrompt}
+              disabled={saving}
+              onCheckedChange={(checked) => {
+                updateDraft({ minimalPrompt: checked });
+              }}
+            />
 
-            <div className="buzz-preference-row">
-              <div className="buzz-preference-row-content">
-                <span className="buzz-preference-row-label">Skip default agy customizations</span>
-                <span className="buzz-preference-row-description">
-                  {SKIP_DEFAULT_CUSTOMIZATIONS_DESCRIPTION}
-                </span>
-              </div>
-              <div className="buzz-preference-row-trailing">
-                <UiSwitch
-                  name="skip-default-customizations"
-                  aria-label="Skip default agy customizations"
-                  checked={!draft.includeDefaultCustomizations}
-                  disabled={saving}
-                  onCheckedChange={(checked) => {
-                    updateDraft({ includeDefaultCustomizations: !checked });
-                  }}
-                />
-              </div>
-            </div>
+            <UiSwitchPreferenceRow
+              name="skip-default-customizations"
+              label="Skip default agy customizations"
+              description={SKIP_DEFAULT_CUSTOMIZATIONS_DESCRIPTION}
+              checked={!draft.includeDefaultCustomizations}
+              disabled={saving}
+              onCheckedChange={(checked) => {
+                updateDraft({ includeDefaultCustomizations: !checked });
+              }}
+            />
 
-            <div className="buzz-preference-row">
-              <div className="buzz-preference-row-content">
-                <span className="buzz-preference-row-label">Sandbox (--sandbox)</span>
-                <span className="buzz-preference-row-description">
-                  {SANDBOX_DESCRIPTION}
-                </span>
-              </div>
-              <div className="buzz-preference-row-trailing">
-                <UiSwitch
-                  name="sandbox"
-                  aria-label="Sandbox (--sandbox)"
-                  checked={draft.sandbox}
-                  disabled={saving}
-                  onCheckedChange={(checked) => {
-                    updateDraft({ sandbox: checked });
-                  }}
-                />
-              </div>
-            </div>
+            <UiSwitchPreferenceRow
+              name="sandbox"
+              label="Sandbox (--sandbox)"
+              description={SANDBOX_DESCRIPTION}
+              checked={draft.sandbox}
+              disabled={saving}
+              onCheckedChange={(checked) => {
+                updateDraft({ sandbox: checked });
+              }}
+            />
 
             {fullAccess ? (
               <p
@@ -1469,9 +1560,7 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
                 {FULL_ACCESS_NOTICE}
               </p>
             ) : null}
-
-            {settingsContent ?? null}
-          </div>
+          </UiSettingsGroup>
         ) : null}
 
         {saveError ? (
@@ -1686,6 +1775,89 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
     const activeModel = activeModelId
       ? activeFamilyModels.find((m) => m.id === activeModelId) ?? null
       : null;
+
+    const hostUi = readPluginUi(ctx);
+    const HostMenu =
+      typeof hostUi?.Menu === "function" && hostUi.menuItemKinds === true
+        ? hostUi.Menu
+        : undefined;
+    if (HostMenu) {
+      const menuItems: PluginMenuItem[] = [
+        ...families.map(([familyName, familyModels]): PluginMenuItem => ({
+          kind: "submenu",
+          label: familyName,
+          items: familyModels.map((model): PluginMenuItem => {
+            if (model.efforts.length > 0) {
+              const currentRadioValue =
+                defaults.model === model.id ? defaults.effort : "__unselected__";
+              return {
+                kind: "submenu",
+                label: model.label,
+                items: [
+                  {
+                    kind: "radio",
+                    "aria-label": `${model.label} thinking`,
+                    value: currentRadioValue,
+                    onValueChange: (effortValue: string) => {
+                      persist({ model: model.id, effort: effortValue });
+                    },
+                    options: [
+                      { value: "", label: "Automatic" },
+                      ...model.efforts.map((level) => ({
+                        value: level.id,
+                        label: level.label,
+                      })),
+                    ],
+                  },
+                ],
+              };
+            }
+            return {
+              kind: "action",
+              label: model.label,
+              onSelect: () => {
+                persist({ model: model.id, effort: "" });
+              },
+            };
+          }),
+        })),
+        ...(families.length > 0 ? ([{ kind: "separator" }] as const) : []),
+        {
+          kind: "action",
+          label: "Use Antigravity default",
+          onSelect: () => persist(EMPTY_DEFAULTS),
+        },
+        {
+          kind: "action",
+          label: "Edit configuration",
+          onSelect: () => onConfigure(),
+        },
+      ];
+
+      const triggerLabel = [modelText, suffixText, effortText].filter(Boolean).join(" ");
+      return (
+        <div
+          data-buzz-ui=""
+          style={{
+            display: "inline-flex",
+            alignItems: "center",
+            gap: "var(--space-2, 8px)",
+          }}
+        >
+          <HostMenu
+            label={triggerLabel}
+            aria-label={`Antigravity default model: ${modelText}${suffixText ? ` ${suffixText}` : ""}${effortText ? `, ${effortText}` : ""}`}
+            align="end"
+            items={menuItems}
+          />
+          {saveError ? (
+            <span role="alert" className="buzz-field-error">
+              {saveError}
+            </span>
+          ) : null}
+        </div>
+      );
+    }
 
     const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
     const vh = typeof window !== "undefined" ? window.innerHeight : 800;
@@ -2046,34 +2218,32 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
             onSubmit={handleSaveDefaults}
             style={{ display: "flex", flexDirection: "column", gap: "var(--space-4, 16px)" }}
           >
-            <UiField label="Default model">
-              <ModelSelect
-                catalog={catalog}
-                loading={modelsLoading}
-                value={draft.model}
-                disabled={saving}
-                onSelect={(nextModelId) => {
-                  const nextEffort = resolveEffortAfterModelChange(
-                    catalog,
-                    nextModelId,
-                    draft.effort,
-                  );
-                  setDraft({ model: nextModelId, effort: nextEffort });
-                }}
-              />
-            </UiField>
+            <ModelSelect
+              label="Default model"
+              catalog={catalog}
+              loading={modelsLoading}
+              value={draft.model}
+              disabled={saving}
+              onSelect={(nextModelId) => {
+                const nextEffort = resolveEffortAfterModelChange(
+                  catalog,
+                  nextModelId,
+                  draft.effort,
+                );
+                setDraft({ model: nextModelId, effort: nextEffort });
+              }}
+            />
 
-            <UiField label="Default thinking">
-              <ThinkingSelect
-                catalog={catalog}
-                selectedModelId={draft.model}
-                value={draft.effort}
-                disabled={saving}
-                onSelect={(nextEffortId) => {
-                  setDraft({ ...draft, effort: nextEffortId });
-                }}
-              />
-            </UiField>
+            <ThinkingSelect
+              label="Default thinking"
+              catalog={catalog}
+              selectedModelId={draft.model}
+              value={draft.effort}
+              disabled={saving}
+              onSelect={(nextEffortId) => {
+                setDraft({ ...draft, effort: nextEffortId });
+              }}
+            />
 
             <p
               role="status"

@@ -10,7 +10,7 @@
 
 Core goals:
 - **One plugin, many specialized agents:** Install the plugin once and spin up as many distinct Buzz agents as needed, each anchored to its own local working directory (`pwd`) and `AGENTS.md` persona/instructions.
-- **Native Buzz ergonomics:** Agents feel like built-in Buzz agents—supporting channels, threads, DMs, Solo chats, live activity bubbles, transcripts, session controls, and composer completions.
+- **Native Buzz ergonomics:** Agents feel like built-in Buzz agents—supporting channels, threads, DMs, Solo chats, live activity bubbles, transcripts, session controls, composer completions, and Buzz 1.0.14 native design-system controls.
 - **Local-first control & transparency:** Everything runs locally via the user's signed-in Antigravity CLI without storing API keys in Buzz, and users always have clear visibility into what each agent is doing.
 
 ---
@@ -33,7 +33,8 @@ Core goals:
 ### Conversation Continuity, Session Controls & Activity Transcripts
 - Conversations persist across turns (scoped per **thread** by default, or per **channel** when configured).
 - Supports Buzz's native session controls: **Stop** (interrupt active or queued work), **New session** (start fresh without deleting chat history), and **Compact** (compress long-running context).
-- Provides a per-agent **Activity** view showing live and historical turns per conversation.
+- Provides a per-agent **Activity** view showing live and historical turns per conversation, with clickable conversation links inside transcripts and isolated activity lookup for routed subthread invocations.
+- Recovers cleanly from expired local Antigravity sign-ins by surfacing sign-in guidance and refreshing the agent session on the next turn without requiring a Buzz restart.
 - Supports Buzz **watches** and **timers** as isolated standalone turns that do not interfere with ongoing chat conversations.
 
 ### Dynamic Models, Thinking Levels & Routing
@@ -82,6 +83,6 @@ Core goals:
 
 ## 4. Non-Goals & Boundaries
 
-- **Desktop-local only:** This plugin runs the user's local `agy` CLI and does not target web-only or hosted execution environments.
+- **Desktop-local only:** This plugin runs the user's local `agy` CLI (optimized for Buzz Desktop 1.0.14+ with graceful fallbacks on older hosts) and does not target web-only or hosted execution environments.
 - **No credential storage:** Buzz never collects or stores Antigravity or Gemini API keys; authentication lives with the user's local CLI environment.
 - **No protected-agent containment claim:** Because Antigravity executes as an external local harness, it refuses Buzz's native protected-agent mode rather than offering weak or misleading containment.

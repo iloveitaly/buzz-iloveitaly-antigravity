@@ -2056,4 +2056,162 @@ describe("Persistent Conversation Bindings, Resume & Mid-Turn Steering", () => {
       await harness.dispose();
     }
   });
+
+  it("recycles the warm ACP process on -32000 auth error, preserves bindings, and surfaces sign-in guidance", async () => {
+    const plugin = await loadPlugin();
+    let failAuth = false;
+
+    const harness = createFakeBuzzContext({
+      homeDir: "/Users/alice",
+      onSpawn: () => ({
+        handlers: {
+          "session/prompt": () => {
+            if (failAuth) {
+              throw new FakeRpcError(-32000, "token expired");
+            }
+            return { stopReason: "end_turn" };
+          },
+        },
+      }),
+    });
+
+    try {
+      await plugin.apply(harness.ctx);
+      const agentType = harness.getRegisteredType<AntigravityConfig>("antigravity");
+      const cfg: AntigravityConfig = {
+        ...agentType.defaults().config,
+        workspace: "~/work",
+        scope: "thread",
+      };
+
+      // Turn 1 establishes a saved binding and warm front process
+      const d1 = createFakeDelivery<AntigravityConfig>(cfg, {
+        channelId: "chan-auth",
+        rootId: "root-auth",
+        eventId: "e-auth-1",
+        content: "Initial turn",
+      });
+      await agentType.run!(d1.delivery);
+      assert.deepEqual(await d1.workingPromises[0], { ok: true });
+      assert.equal(harness.spawns.length, 1);
+
+      // Turn 2 hits -32000 auth expiry during session/prompt
+      failAuth = true;
+      const d2 = createFakeDelivery<AntigravityConfig>(cfg, {
+        channelId: "chan-auth",
+        rootId: "root-auth",
+        eventId: "e-auth-2",
+        content: "Expired token turn",
+      });
+      await agentType.run!(d2.delivery);
+      const res2 = (await d2.workingPromises[0]) as { ok: boolean; error?: string };
+      assert.equal(res2.ok, false);
+      assert.match(res2.error ?? "", /Authentication required/i);
+      assert.match(res2.error ?? "", /agy acp --login/);
+
+      // Binding must remain preserved
+      const storedAfterAuthErr = JSON.parse(
+        harness.storageData.get("com.iloveitaly.antigravity.sessions.v1:agent-1") ?? "{}",
+      ) as Record<string, StoredBinding>;
+      assert.equal(storedAfterAuthErr["chan-auth/root-auth"]?.sessionId, "fake-session-1");
+
+      // After user signs in again, Turn 3 must spawn a fresh ACP process instead of reusing the stale one
+      failAuth = false;
+      const d3 = createFakeDelivery<AntigravityConfig>(cfg, {
+        channelId: "chan-auth",
+        rootId: "root-auth",
+        eventId: "e-auth-3",
+        content: "After re-login",
+      });
+      await agentType.run!(d3.delivery);
+      assert.deepEqual(await d3.workingPromises[0], { ok: true });
+      assert.equal(
+        harness.spawns.length,
+        2,
+        "must spawn a fresh ACP process after -32000 recycled the previous warm process",
+      );
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  it("commits the session binding when a final: true send triggers cancel, while explicit Stop still wins", async () => {
+    const plugin = await loadPlugin();
+    let resolvePrompt!: (val: unknown) => void;
+    let promptStarted!: () => void;
+
+    const harness = createFakeBuzzContext({
+      homeDir: "/Users/alice",
+      onSpawn: () => ({
+        handlers: {
+          "session/prompt": () =>
+            new Promise((resolve) => {
+              resolvePrompt = resolve;
+              promptStarted();
+            }),
+        },
+      }),
+    });
+
+    try {
+      await plugin.apply(harness.ctx);
+      const agentType = harness.getRegisteredType<AntigravityConfig>("antigravity");
+      const cfg: AntigravityConfig = {
+        ...agentType.defaults().config,
+        workspace: "~/work",
+        scope: "thread",
+      };
+
+      const started1 = new Promise<void>((r) => {
+        promptStarted = r;
+      });
+      const d1 = createFakeDelivery<AntigravityConfig>(cfg, {
+        channelId: "chan-final",
+        rootId: "root-final-1",
+        eventId: "e-final-1",
+        content: "Post a final answer",
+      });
+      await agentType.run!(d1.delivery);
+      await started1;
+
+      const peer = harness.spawns[0].peer;
+      const mcpUrl = harness.mcpServers[0].url;
+      await harness.invokeMcp(mcpUrl, {
+        jsonrpc: "2.0",
+        id: 10,
+        method: "tools/call",
+        params: {
+          name: "send",
+          arguments: { text: "All done", final: true },
+          _meta: { "agent-tool-call-request-id": "call-final-1" },
+        },
+      });
+
+      // Completing the tool call triggers Buzz's own session/cancel
+      peer.emitSessionUpdate("fake-session-1", {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call-final-1",
+        status: "completed",
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.ok(
+        peer.notifications.some((n) => n.method === "session/cancel"),
+        "final: true send completion must send session/cancel",
+      );
+
+      resolvePrompt({ stopReason: "cancelled" });
+      assert.deepEqual(await d1.workingPromises[0], { ok: true });
+
+      const stored = JSON.parse(
+        harness.storageData.get("com.iloveitaly.antigravity.sessions.v1:agent-1") ?? "{}",
+      ) as Record<string, StoredBinding>;
+      assert.equal(
+        stored["chan-final/root-final-1"]?.sessionId,
+        "fake-session-1",
+        "final-send cancel must still commit the conversation binding",
+      );
+    } finally {
+      await harness.dispose();
+    }
+  });
 });

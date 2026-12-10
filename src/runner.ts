@@ -11,8 +11,10 @@ import type {
 import {
   AcpBridgePool,
   applySessionConfigOptions,
+  AUTH_REQUIRED_GUIDANCE,
   callWithMetaFallback,
   CANCEL_GRACE_TIMEOUT_MS,
+  isAuthRequiredError,
   tryReopenSession,
   type AcpPromptResult,
   type AcpSessionResult,
@@ -414,8 +416,10 @@ export function createHarnessRunner(
     let cancelGraceTimer: ReturnType<typeof setTimeout> | undefined;
     let handedOff = false;
     let mcpCallBuffer: McpToolCallEvent[] | undefined = [];
+    let onFinalToolCall: ((ev: McpToolCallEvent) => void) | undefined;
     let forwardMcpCall = (ev: McpToolCallEvent): void => {
       mcpCallBuffer?.push(ev);
+      onFinalToolCall?.(ev);
     };
 
     const activeCleanup: ActiveTurnCleanup = {
@@ -707,14 +711,38 @@ export function createHarnessRunner(
           }
         }
         mcpCallBuffer = undefined;
-        forwardMcpCall = (ev) => turnTranscript.recordMcpToolResult(ev);
+        forwardMcpCall = (ev) => {
+          turnTranscript.recordMcpToolResult(ev);
+          onFinalToolCall?.(ev);
+        };
       } else {
         mcpCallBuffer = undefined;
-        forwardMcpCall = () => {};
+        forwardMcpCall = (ev) => {
+          onFinalToolCall?.(ev);
+        };
       }
+      let stopped = false;
+      let cancelRequested = false;
+      let pendingFinalToolCallId: string | undefined;
+      let endedByFinalSend = false;
+      const currentSessionId = sessionId;
       let actionCorrelated = true;
       const reportedActionIds = new Set<string>();
       unsubscribeUpdates = client.subscribeSession(sessionId, (update) => {
+        if (
+          pendingFinalToolCallId &&
+          !stopped &&
+          !cancelRequested &&
+          update.sessionUpdate === "tool_call_update" &&
+          update.toolCallId === pendingFinalToolCallId &&
+          (update.status === "completed" || update.status === "failed")
+        ) {
+          pendingFinalToolCallId = undefined;
+          endedByFinalSend = true;
+          void client.sessionCancel(currentSessionId).catch(() => {
+            // Best-effort cancel after final send completed.
+          });
+        }
         if (
           update.sessionUpdate === "usage_update" &&
           typeof update.used === "number" &&
@@ -743,14 +771,11 @@ export function createHarnessRunner(
           ? `<system>\n${systemPrompt}\n</system>\n\n${initialPromptText}`
           : initialPromptText;
 
-      let stopped = false;
-      let cancelRequested = false;
-      const currentSessionId = sessionId;
-
       const sendCancel = async (): Promise<void> => {
         if (cancelRequested) return;
         cancelRequested = true;
         stopped = true;
+        pendingFinalToolCallId = undefined;
         if (mcpSession) {
           const s = mcpSession;
           mcpSession = undefined;
@@ -803,6 +828,20 @@ export function createHarnessRunner(
       let latestPromptCancelled = false;
       let lastStopReason: string | undefined;
       let promptError: unknown = undefined;
+
+      onFinalToolCall = (ev) => {
+        if (
+          ev.succeeded &&
+          ev.isFinal &&
+          ev.toolCallId &&
+          !stopped &&
+          !cancelRequested &&
+          slot.queue.length === 0 &&
+          inFlightPrompts.size === 1
+        ) {
+          pendingFinalToolCallId = ev.toolCallId;
+        }
+      };
 
       const trackPrompt = (rpcPromise: Promise<AcpPromptResult>): void => {
         const seq = ++latestPromptSeq;
@@ -896,6 +935,8 @@ export function createHarnessRunner(
           steerDelivery.workingUntil(steerDone);
 
           actionCorrelated = false;
+          pendingFinalToolCallId = undefined;
+          endedByFinalSend = false;
           mcpTracker.reset();
           activity.resetAssistantText();
           activity.resetLastStep();
@@ -931,16 +972,21 @@ export function createHarnessRunner(
 
           activeTurn.phase = "closing";
 
-          if (stopped || latestPromptCancelled) {
+          if (stopped || (latestPromptCancelled && !endedByFinalSend)) {
             outcome = { ok: true, stopped: true };
           } else if (promptError !== undefined) {
-            outcome = {
-              ok: false,
-              error:
-                promptError instanceof Error
-                  ? promptError.message
-                  : String(promptError),
-            };
+            if (isAuthRequiredError(promptError)) {
+              void bridgePool.recycle(delivery.agent.key);
+              outcome = { ok: false, error: AUTH_REQUIRED_GUIDANCE };
+            } else {
+              outcome = {
+                ok: false,
+                error:
+                  promptError instanceof Error
+                    ? promptError.message
+                    : String(promptError),
+              };
+            }
           } else {
             if (hasMentionTrigger && !mcpTracker.hasAnswered()) {
               const replyText = activity.getAssistantText().trim();
@@ -1041,6 +1087,9 @@ export function createHarnessRunner(
           activePrompt = undefined;
         }
         await closeResources();
+        if (isAuthRequiredError(err)) {
+          await bridgePool.recycle(delivery.agent.key);
+        }
         releaseSlotOnAbortOrFailure();
       }
       throw err;

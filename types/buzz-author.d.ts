@@ -1,5 +1,5 @@
 // Vendored type-only @buzz/author contract extracted from block/buzz-app/main
-// (corresponding to @buzz/author 0.0.0-preview.2 / Buzz Desktop 1.0.6+).
+// (corresponding to Buzz Desktop 1.0.14).
 // Runtime capabilities come from the injected Cordis `ctx`; never import
 // `@buzz/author` or `react` at runtime.
 
@@ -60,12 +60,15 @@ declare module "@buzz/author" {
     managedFiles?: boolean;
     publicImages?: boolean;
     publicPages?: boolean;
+    webhookGateway?: boolean;
+    deviceSettingWrites?: boolean;
   }>;
 
   export type PluginManifest = Readonly<{
     id: string;
     name: string;
     apiVersion: 1;
+    minBuzzVersion?: string;
     description?: string;
     updates?: Readonly<{ defaultEnabled: boolean }>;
     discovery?: Readonly<{
@@ -162,6 +165,17 @@ declare module "@buzz/author" {
 
   export type HostMcpOptions = Readonly<{ sharedSession?: boolean }>;
 
+  export type HostListedFile = Readonly<{ path: string; mtimeMs: number }>;
+
+  export type HostFileStat = Readonly<{
+    size: number;
+    mtimeMs: number;
+    ctimeMs: number;
+    fileId: string;
+  }>;
+
+  export type HostPlatform = Readonly<{ os: string; arch: string }>;
+
   export interface Host {
     runCommand(id: string, input?: string): Promise<string | null>;
     spawn?: (id: string, options?: HostProcessOptions) => Promise<HostProcess>;
@@ -173,10 +187,18 @@ declare module "@buzz/author" {
       path: string,
       options?: Readonly<{ cwd?: string }>,
     ) => Promise<Uint8Array>;
+    listFiles?: (
+      dir: string,
+      options: Readonly<{ suffix: string }>,
+    ) => Promise<readonly HostListedFile[]>;
+    stat?: (path: string) => Promise<HostFileStat>;
+    listEntries?: (dir: string) => Promise<readonly string[]>;
+    readLink?: (path: string) => Promise<string | null>;
     resolveDirectory?: (
       path: string,
       options?: Readonly<{ create?: boolean }>,
     ) => Promise<string>;
+    platform?: () => Promise<HostPlatform>;
     request(input: HostRequest): Promise<HostResponse>;
     writeClipboardText?: (text: string) => Promise<void>;
   }
@@ -246,12 +268,62 @@ declare module "@buzz/author" {
     preventClose?: boolean | undefined;
   }>;
 
-  export type PluginMenuItem = Readonly<{
+  export type PluginMenuAction = Readonly<{
+    kind?: "action" | undefined;
     label: string;
+    description?: string | undefined;
     onSelect: () => void;
     tone?: "default" | "destructive" | undefined;
     disabled?: boolean | undefined;
   }>;
+
+  export type PluginMenuCheckbox = Readonly<{
+    kind: "checkbox";
+    label: string;
+    description?: string | undefined;
+    checked: boolean;
+    onCheckedChange: (checked: boolean) => void;
+    disabled?: boolean | undefined;
+  }>;
+
+  export type PluginMenuRadioGroup = Readonly<{
+    kind: "radio";
+    label?: string | undefined;
+    "aria-label"?: string | undefined;
+    value: string;
+    onValueChange: (value: string) => void;
+    options: readonly Readonly<{
+      value: string;
+      label: string;
+      description?: string | undefined;
+      disabled?: boolean | undefined;
+    }>[];
+  }>;
+
+  export type PluginMenuGroup = Readonly<{
+    kind: "group";
+    label: string;
+    items: readonly PluginMenuItem[];
+  }>;
+
+  export type PluginMenuSubmenu = Readonly<{
+    kind: "submenu";
+    label: string;
+    items: readonly PluginMenuItem[];
+    disabled?: boolean | undefined;
+  }>;
+
+  export type PluginMenuSeparator = Readonly<{ kind: "separator" }>;
+  export type PluginMenuNote = Readonly<{ kind: "note"; text: string }>;
+
+  export type PluginMenuItem =
+    | PluginMenuAction
+    | PluginMenuCheckbox
+    | PluginMenuRadioGroup
+    | PluginMenuGroup
+    | PluginMenuSubmenu
+    | PluginMenuSeparator
+    | PluginMenuNote;
 
   export type PluginMenuProps = Readonly<
     {
@@ -265,13 +337,120 @@ declare module "@buzz/author" {
     )
   >;
 
+  export type PluginSelectOption = Readonly<{
+    value: string;
+    label: string;
+    description?: ReactNode;
+    disabled?: boolean | undefined;
+  }>;
+
+  export type PluginSelectProps = Readonly<{
+    label: string;
+    value: string;
+    onValueChange: (value: string) => void;
+    options?: readonly PluginSelectOption[] | undefined;
+    groups?:
+      | readonly Readonly<{
+          label: string;
+          separator?: boolean | undefined;
+          options: readonly PluginSelectOption[];
+        }>[]
+      | undefined;
+    variant?: "field" | "preference" | "compact" | undefined;
+    description?: ReactNode;
+    error?: ReactNode;
+    placeholder?: string | undefined;
+    disabled?: boolean | undefined;
+    name?: string | undefined;
+  }>;
+
+  export type PluginSettingsGroupProps = Readonly<{
+    children?: ReactNode;
+    layout?: "rows" | "form" | "cards" | undefined;
+  }>;
+
+  export type PluginPreferenceRowProps = Readonly<{
+    title: ReactNode;
+    subtitle?: ReactNode;
+    icon?: ReactNode;
+    trailing?: ReactNode;
+    onClick?: (() => void) | undefined;
+    loading?: boolean | undefined;
+    feedback?: ReactNode;
+    controlId?: string | undefined;
+    tone?: "default" | "danger" | undefined;
+    disabled?: boolean | undefined;
+    "aria-label"?: string | undefined;
+  }>;
+
+  export type PluginSwitchPreferenceRowProps = Readonly<{
+    label: string;
+    description?: string | undefined;
+    icon?: ReactNode;
+    feedback?: ReactNode;
+    checked?: boolean | undefined;
+    defaultChecked?: boolean | undefined;
+    onCheckedChange?: ((checked: boolean) => void) | undefined;
+    disabled?: boolean | undefined;
+    name?: string | undefined;
+    id?: string | undefined;
+    "aria-label"?: string | undefined;
+  }>;
+
+  export type PluginEmptyStateProps = Readonly<{
+    title: string;
+    description?: ReactNode;
+    icon?: ReactNode;
+    action?: ReactNode;
+    level?: 3 | 4 | undefined;
+    frame?: "card" | "none" | undefined;
+  }>;
+
+  export type PluginLoadingRegionProps = Readonly<{
+    pending: boolean;
+    label: ReactNode;
+    children?: ReactNode | ((showPending: boolean) => ReactNode);
+    feedback?: ReactNode;
+    statusVisibility?: "visible" | "screen-reader" | undefined;
+  }>;
+
+  export type PluginBadgeProps = Readonly<{
+    children?: ReactNode;
+    tone?:
+      | "neutral"
+      | "accent"
+      | "success"
+      | "warning"
+      | "danger"
+      | "info"
+      | undefined;
+    size?: "sm" | "md" | undefined;
+  }>;
+
+  export type PluginRelativeTimeProps = Readonly<{
+    /** Unix seconds. */
+    time: number;
+    format?: "long" | "short" | undefined;
+  }>;
+
+  type PluginUiControl<Props> = ((props: Props) => ReactElement | null) | undefined;
+
   export type PluginUi = Readonly<{
     Button: (props: PluginButtonProps) => ReactElement;
     Input: (props: PluginInputProps) => ReactElement;
     Field: (props: PluginFieldProps) => ReactElement;
     Switch: (props: PluginSwitchProps) => ReactElement;
     Dialog: (props: PluginDialogProps) => ReactElement;
-    Menu?: ((props: PluginMenuProps) => ReactElement) | undefined;
+    Menu?: PluginUiControl<PluginMenuProps>;
+    menuItemKinds?: true | undefined;
+    Badge?: PluginUiControl<PluginBadgeProps>;
+    Select?: PluginUiControl<PluginSelectProps>;
+    SettingsGroup?: PluginUiControl<PluginSettingsGroupProps>;
+    PreferenceRow?: PluginUiControl<PluginPreferenceRowProps>;
+    SwitchPreferenceRow?: PluginUiControl<PluginSwitchPreferenceRowProps>;
+    EmptyState?: PluginUiControl<PluginEmptyStateProps>;
+    LoadingRegion?: PluginUiControl<PluginLoadingRegionProps>;
+    RelativeTime?: PluginUiControl<PluginRelativeTimeProps>;
   }>;
 
   // ---------------------------------------------------------------------------
@@ -394,6 +573,7 @@ declare module "@buzz/author" {
     missing: ReactNode;
     failed: string;
     notes?: (transcript: T) => ReactNode;
+    openConversation?: AgentViewProps["openConversation"];
   };
 
   export type PanelSubviewProps = {
@@ -523,6 +703,7 @@ declare module "@buzz/author" {
   export type AgentConversation = Readonly<{
     channelId: string;
     rootId?: string;
+    invocation?: true;
   }>;
 
   export type TranscriptRequest = Readonly<{ opening: number; done(): void }>;
@@ -536,7 +717,6 @@ declare module "@buzz/author" {
     save(config: Config, options?: { base: unknown }): Promise<void>;
     settingsHost?: AgentSettingsHost;
     settingsSection?: "identity" | "runtime";
-    settingsContent?: ReactNode;
   };
 
   export type TabProps<Config = unknown> = AgentViewProps<Config>;
@@ -743,6 +923,7 @@ declare module "@buzz/author" {
 
   export type AgentType<Config = unknown> = {
     readonly supportsGuardedWake?: true;
+    conversationAddsAttention?: true;
     id: string;
     title: string;
     description?: string;
@@ -888,6 +1069,7 @@ declare module "@buzz/author" {
 
   export type CompletionResult = Readonly<{
     items: readonly CompletionSuggestion[];
+    spaceId?: string | undefined;
     status?: string;
     retry?: () => void;
   }>;
@@ -903,6 +1085,7 @@ declare module "@buzz/author" {
     id: string;
     title: string;
     order?: number;
+    endKeys?: readonly string[];
     match(
       observation: ComposerObservation,
       context: CompletionContext,

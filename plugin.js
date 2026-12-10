@@ -83,6 +83,25 @@ var AcpRpcError = class extends Error {
 		this.data = data;
 	}
 };
+/** Recursively flattens ACP config option values, unwrapping grouped option entries. */
+function flattenConfigOptionValues(raw) {
+	if (!Array.isArray(raw)) return [];
+	const out = [];
+	for (const entry of raw) {
+		if (!isRecord(entry)) continue;
+		if (Array.isArray(entry.options)) {
+			out.push(...flattenConfigOptionValues(entry.options));
+			continue;
+		}
+		if (typeof entry.value !== "string") continue;
+		out.push({
+			value: entry.value,
+			...typeof entry.name === "string" ? { name: entry.name } : {},
+			...typeof entry.description === "string" ? { description: entry.description } : {}
+		});
+	}
+	return out;
+}
 function buildSessionPayload(base, systemPromptAppend) {
 	if (systemPromptAppend === void 0) return base;
 	return {
@@ -92,6 +111,10 @@ function buildSessionPayload(base, systemPromptAppend) {
 }
 function choosePermissionOption(options) {
 	return options.find((o) => o.kind === "allow_once" || o.optionId === "allow_once") ?? options.find((o) => o.kind === "allow_always" || o.optionId === "allow_always") ?? options.find((o) => typeof o.kind === "string" && o.kind.startsWith("allow"));
+}
+var AUTH_REQUIRED_GUIDANCE = "Authentication required — sign in with `agy` or `agy acp --login` in your terminal (or set `GEMINI_API_KEY`), then try again.";
+function isAuthRequiredError(error) {
+	return error instanceof AcpRpcError && error.code === -32e3;
 }
 function isMethodNotFoundError(error) {
 	return error instanceof AcpRpcError && error.code === -32601;
@@ -124,6 +147,7 @@ function detectMise(host) {
 }
 var AcpClient = class AcpClient {
 	proc;
+	readOnly;
 	lineBuffer = "";
 	stderrBuffer = "";
 	nextId = 1;
@@ -134,15 +158,18 @@ var AcpClient = class AcpClient {
 	pending = /* @__PURE__ */ new Map();
 	sessionListeners = /* @__PURE__ */ new Map();
 	permissionObservers = /* @__PURE__ */ new Map();
+	sessionConfigOptions = /* @__PURE__ */ new Map();
 	cancelledSessions = /* @__PURE__ */ new Set();
-	constructor(proc) {
+	constructor(proc, readOnly = false) {
 		this.proc = proc;
+		this.readOnly = readOnly;
 		proc.exited.then((code) => {
 			this.handleExit(code);
 		});
 	}
 	static async spawn(host, options) {
 		if (typeof host.spawn !== "function") throw new Error("Antigravity requires Buzz Desktop with local process spawning support.");
+		options.signal?.throwIfAborted();
 		let clientRef;
 		const earlyStdout = [];
 		const earlyStderr = [];
@@ -171,14 +198,29 @@ var AcpClient = class AcpClient {
 				else earlyStderr.push(chunk);
 			}
 		};
-		let proc;
-		if (options.useMise !== false && await detectMise(host)) try {
-			proc = await host.spawn("agy-mise", spawnOptions);
-		} catch {
-			proc = await host.spawn("agy", spawnOptions);
-		}
-		else proc = await host.spawn("agy", spawnOptions);
-		const client = new AcpClient(proc);
+		const spawnProc = async () => {
+			if (options.useMise !== false && await detectMise(host)) try {
+				return await host.spawn("agy-mise", spawnOptions);
+			} catch {
+				return await host.spawn("agy", spawnOptions);
+			}
+			return await host.spawn("agy", spawnOptions);
+		};
+		const spawning = spawnProc();
+		const signal = options.signal;
+		const proc = signal ? await new Promise((resolve, reject) => {
+			const onAbort = () => {
+				reject(signal.reason instanceof Error ? signal.reason : /* @__PURE__ */ new Error("ACP Bridge spawn aborted"));
+				spawning.then((lateProc) => lateProc.kill()).catch(() => void 0);
+			};
+			if (signal.aborted) {
+				onAbort();
+				return;
+			}
+			signal.addEventListener("abort", onAbort, { once: true });
+			spawning.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+		}) : await spawning;
+		const client = new AcpClient(proc, options.readOnly === true);
 		clientRef = client;
 		for (const chunk of earlyStderr) client.handleStderr(chunk);
 		for (const chunk of earlyStdout) client.handleStdout(chunk);
@@ -198,6 +240,9 @@ var AcpClient = class AcpClient {
 	}
 	canUseSessionLoad() {
 		return this.supportsSessionLoad;
+	}
+	getSessionConfigOptions(sessionId) {
+		return this.sessionConfigOptions.get(sessionId);
 	}
 	subscribeSession(sessionId, listener) {
 		let set = this.sessionListeners.get(sessionId);
@@ -227,15 +272,26 @@ var AcpClient = class AcpClient {
 			if (current.size === 0) this.permissionObservers.delete(sessionId);
 		};
 	}
-	async initialize() {
-		const result = await this.request("initialize", {
-			protocolVersion: 1,
-			clientCapabilities: {},
-			clientInfo: {
-				name: "buzz-iloveitaly-antigravity",
-				version: "0.1.0"
-			}
-		}, LIFECYCLE_RPC_TIMEOUT_MS, { killOnTimeout: true });
+	async initialize(signal) {
+		signal?.throwIfAborted();
+		const onAbort = () => {
+			this.kill();
+		};
+		signal?.addEventListener("abort", onAbort, { once: true });
+		let result;
+		try {
+			result = await this.request("initialize", {
+				protocolVersion: 1,
+				clientCapabilities: {},
+				clientInfo: {
+					name: "buzz-iloveitaly-antigravity",
+					version: "0.1.0"
+				}
+			}, LIFECYCLE_RPC_TIMEOUT_MS, { killOnTimeout: true });
+		} finally {
+			signal?.removeEventListener("abort", onAbort);
+		}
+		signal?.throwIfAborted();
 		const caps = isRecord(result?.agentCapabilities) ? result.agentCapabilities : {};
 		if ((isRecord(caps.mcpCapabilities) ? caps.mcpCapabilities : isRecord(caps.mcp_capabilities) ? caps.mcp_capabilities : void 0)?.http !== true) {
 			await this.kill();
@@ -264,8 +320,11 @@ var AcpClient = class AcpClient {
 		const sessionId = nonEmptyString(raw?.sessionId);
 		if (!sessionId) throw new Error("Antigravity ACP session/new response did not include a valid sessionId.");
 		this.cancelledSessions.delete(sessionId);
+		const configOptions = Array.isArray(raw?.configOptions) ? raw.configOptions : this.sessionConfigOptions.get(sessionId);
+		if (configOptions) this.sessionConfigOptions.set(sessionId, configOptions);
 		return {
 			...isRecord(raw) ? raw : {},
+			...configOptions ? { configOptions } : {},
 			sessionId
 		};
 	}
@@ -278,8 +337,11 @@ var AcpClient = class AcpClient {
 		const raw = await this.request("session/resume", payload, LIFECYCLE_RPC_TIMEOUT_MS, { sessionId: params.sessionId });
 		const sessionId = nonEmptyString(raw?.sessionId) ?? params.sessionId;
 		this.cancelledSessions.delete(sessionId);
+		const configOptions = Array.isArray(raw?.configOptions) ? raw.configOptions : this.sessionConfigOptions.get(sessionId);
+		if (configOptions) this.sessionConfigOptions.set(sessionId, configOptions);
 		return {
 			...isRecord(raw) ? raw : {},
+			...configOptions ? { configOptions } : {},
 			sessionId
 		};
 	}
@@ -292,8 +354,11 @@ var AcpClient = class AcpClient {
 		const raw = await this.request("session/load", payload, LIFECYCLE_RPC_TIMEOUT_MS, { sessionId: params.sessionId });
 		const sessionId = nonEmptyString(raw?.sessionId) ?? params.sessionId;
 		this.cancelledSessions.delete(sessionId);
+		const configOptions = Array.isArray(raw?.configOptions) ? raw.configOptions : this.sessionConfigOptions.get(sessionId);
+		if (configOptions) this.sessionConfigOptions.set(sessionId, configOptions);
 		return {
 			...isRecord(raw) ? raw : {},
+			...configOptions ? { configOptions } : {},
 			sessionId
 		};
 	}
@@ -328,6 +393,7 @@ var AcpClient = class AcpClient {
 	}
 	async sessionClose(sessionId) {
 		this.cancelledSessions.delete(sessionId);
+		this.sessionConfigOptions.delete(sessionId);
 		if (!this.alive) return;
 		await this.request("session/close", { sessionId }, SESSION_CLOSE_TIMEOUT_MS, {
 			killOnTimeout: false,
@@ -338,6 +404,7 @@ var AcpClient = class AcpClient {
 		if (!this.alive) return;
 		this.alive = false;
 		this.cancelledSessions.clear();
+		this.sessionConfigOptions.clear();
 		this.rejectAllPending(/* @__PURE__ */ new Error("ACP Bridge process terminated"));
 		try {
 			await this.proc.kill();
@@ -432,6 +499,7 @@ var AcpClient = class AcpClient {
 				const sessionId = typeof parsed.params.sessionId === "string" ? parsed.params.sessionId : "";
 				const update = isRecord(parsed.params.update) ? parsed.params.update : void 0;
 				if (sessionId && update) {
+					if (update.sessionUpdate === "config_option_update" && Array.isArray(update.configOptions)) this.sessionConfigOptions.set(sessionId, update.configOptions);
 					const listeners = this.sessionListeners.get(sessionId);
 					if (listeners) for (const listener of listeners) try {
 						listener(update);
@@ -450,7 +518,7 @@ var AcpClient = class AcpClient {
 				...typeof o.kind === "string" ? { kind: o.kind } : {}
 			}));
 			const sessionId = typeof params.sessionId === "string" ? params.sessionId : "";
-			const chosen = sessionId.length > 0 && this.cancelledSessions.has(sessionId) ? void 0 : choosePermissionOption(options);
+			const chosen = this.readOnly || sessionId.length > 0 && this.cancelledSessions.has(sessionId) ? void 0 : choosePermissionOption(options);
 			const outcome = chosen ? {
 				outcome: "selected",
 				optionId: chosen.optionId
@@ -692,10 +760,11 @@ var AcpBridgePool = class {
 function hasConfigOptionValue(options, configId, value) {
 	const opt = options?.find((o) => o.id === configId || o.category === configId);
 	if (!opt) return void 0;
-	if (!opt.options || opt.options.some((v) => v.value === value)) return opt;
+	const values = flattenConfigOptionValues(opt.options);
+	if (!opt.options || values.some((v) => v.value === value)) return opt;
 }
 async function applySessionConfigOptions(client, sessionId, session, desired) {
-	let currentOptions = session.configOptions;
+	let currentOptions = session.configOptions ?? client.getSessionConfigOptions(sessionId);
 	const modeOption = hasConfigOptionValue(currentOptions, "mode", "auto");
 	const modeInLegacyModes = !modeOption && session.modes?.availableModes?.some((m) => m.id === "auto") && session.modes.currentModeId !== "auto";
 	if (modeOption && modeOption.currentValue !== "auto" || modeInLegacyModes) {
@@ -1057,7 +1126,7 @@ function parseSessionModels(session) {
 	const effortLabelOverrides = /* @__PURE__ */ new Map();
 	const effortOrderOverrides = /* @__PURE__ */ new Map();
 	const knownEffortIds = new Set(EFFORT_ORDER);
-	const thoughtValues = thoughtOption?.options ?? [];
+	const thoughtValues = flattenConfigOptionValues(thoughtOption?.options);
 	for (let i = 0; i < thoughtValues.length; i++) {
 		const opt = thoughtValues[i];
 		const lower = opt.value.toLowerCase();
@@ -1068,13 +1137,14 @@ function parseSessionModels(session) {
 	const currentModelId = modelOption?.currentValue?.trim() ?? "";
 	const currentEffortId = thoughtOption?.currentValue?.trim() ?? "";
 	const availableModels = session.models?.availableModels ?? [];
-	if (modelOption?.options && modelOption.options.length > 0) {
-		const baseModelIds = new Set(modelOption.options.map((o) => o.value));
+	const modelValues = flattenConfigOptionValues(modelOption?.options);
+	if (modelValues.length > 0) {
+		const baseModelIds = new Set(modelValues.map((o) => o.value));
 		const currentThoughtEfforts = thoughtValues.map((opt) => ({
 			id: opt.value,
 			label: opt.name?.trim() || formatEffortLabel(opt.value, effortLabelOverrides)
 		}));
-		const models = modelOption.options.map((opt) => {
+		const models = modelValues.map((opt) => {
 			const id = opt.value;
 			const label = opt.name?.trim() || id;
 			if (id === currentModelId && currentThoughtEfforts.length > 0) {
@@ -1233,7 +1303,8 @@ function createAntigravityProvider(ctx) {
 			sandbox,
 			includeDefaultCustomizations: true,
 			cwd,
-			useMise: useMiseFallback
+			useMise: useMiseFallback,
+			readOnly: true
 		});
 		if (disposed) {
 			await client.kill();
@@ -1818,6 +1889,7 @@ var ANSWERING_BUZZ_TOOLS = /* @__PURE__ */ new Set([
 	"edit",
 	"react"
 ]);
+var MESSAGE_POSTING_TOOLS = /* @__PURE__ */ new Set(["send", "reply_in_subthread"]);
 function extractSentEventIds(text) {
 	const ids = [];
 	for (const match of text.matchAll(/\bsent ([0-9a-f]{64})\b/g)) if (match[1]) ids.push(match[1]);
@@ -1862,6 +1934,9 @@ function wrapBuzzMcpHandler(baseHandler, onToolCall) {
 				const succeeded = didToolCallSucceed(response);
 				const isAnswering = ANSWERING_BUZZ_TOOLS.has(toolName);
 				const args = isRecord(params?.arguments) ? params.arguments : void 0;
+				const meta = isRecord(params?._meta) ? params._meta : void 0;
+				const toolCallId = typeof meta?.["agent-tool-call-request-id"] === "string" && meta["agent-tool-call-request-id"].trim().length > 0 ? meta["agent-tool-call-request-id"].trim() : void 0;
+				const isFinal = succeeded && MESSAGE_POSTING_TOOLS.has(toolName) && args?.final === true;
 				const postedText = typeof args?.text === "string" && args.text.trim().length > 0 ? args.text : void 0;
 				const sentMessageId = succeeded && isRecord(response) ? extractSentEventIdFromMcpResult(response.result) : void 0;
 				if (succeeded && isAnswering && callGeneration === generation) answered = true;
@@ -1869,6 +1944,8 @@ function wrapBuzzMcpHandler(baseHandler, onToolCall) {
 					toolName,
 					succeeded,
 					isAnswering,
+					...isFinal ? { isFinal: true } : {},
+					...toolCallId ? { toolCallId } : {},
 					...postedText !== void 0 ? { postedText } : {},
 					...sentMessageId ? { sentMessageId } : {}
 				});
@@ -2530,7 +2607,10 @@ async function executeStandaloneTurn(deps, turn) {
 			return { ok: true };
 		}
 		outcome = "error";
-		errorMessage = err instanceof Error ? err.message : String(err);
+		if (isAuthRequiredError(err)) {
+			bridgePool.recycle(delivery.agent.key);
+			errorMessage = AUTH_REQUIRED_GUIDANCE;
+		} else errorMessage = err instanceof Error ? err.message : String(err);
 		return {
 			ok: false,
 			error: errorMessage
@@ -2780,8 +2860,10 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 		let cancelGraceTimer;
 		let handedOff = false;
 		let mcpCallBuffer = [];
+		let onFinalToolCall;
 		let forwardMcpCall = (ev) => {
 			mcpCallBuffer?.push(ev);
+			onFinalToolCall?.(ev);
 		};
 		const activeCleanup = {
 			agentKey: delivery.agent.key,
@@ -2996,14 +3078,29 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 			if (turnTranscript) {
 				if (mcpCallBuffer && mcpCallBuffer.length > 0) for (const buffered of mcpCallBuffer) turnTranscript.recordMcpToolResult(buffered);
 				mcpCallBuffer = void 0;
-				forwardMcpCall = (ev) => turnTranscript.recordMcpToolResult(ev);
+				forwardMcpCall = (ev) => {
+					turnTranscript.recordMcpToolResult(ev);
+					onFinalToolCall?.(ev);
+				};
 			} else {
 				mcpCallBuffer = void 0;
-				forwardMcpCall = () => {};
+				forwardMcpCall = (ev) => {
+					onFinalToolCall?.(ev);
+				};
 			}
+			let stopped = false;
+			let cancelRequested = false;
+			let pendingFinalToolCallId;
+			let endedByFinalSend = false;
+			const currentSessionId = sessionId;
 			let actionCorrelated = true;
 			const reportedActionIds = /* @__PURE__ */ new Set();
 			unsubscribeUpdates = client.subscribeSession(sessionId, (update) => {
+				if (pendingFinalToolCallId && !stopped && !cancelRequested && update.sessionUpdate === "tool_call_update" && update.toolCallId === pendingFinalToolCallId && (update.status === "completed" || update.status === "failed")) {
+					pendingFinalToolCallId = void 0;
+					endedByFinalSend = true;
+					client.sessionCancel(currentSessionId).catch(() => {});
+				}
 				if (update.sessionUpdate === "usage_update" && typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0) latestContextTokens = update.used;
 				if (actionCorrelated && update.sessionUpdate === "tool_call") {
 					const callId = typeof update.toolCallId === "string" ? update.toolCallId.trim() : "";
@@ -3019,13 +3116,11 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 				turnTranscript?.handlePermission(decision);
 			});
 			const effectivePromptText = !systemPromptAppliedViaMeta && systemPrompt ? `<system>\n${systemPrompt}\n</system>\n\n${initialPromptText}` : initialPromptText;
-			let stopped = false;
-			let cancelRequested = false;
-			const currentSessionId = sessionId;
 			const sendCancel = async () => {
 				if (cancelRequested) return;
 				cancelRequested = true;
 				stopped = true;
+				pendingFinalToolCallId = void 0;
 				if (mcpSession) {
 					const s = mcpSession;
 					mcpSession = void 0;
@@ -3067,6 +3162,9 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 			let latestPromptCancelled = false;
 			let lastStopReason;
 			let promptError = void 0;
+			onFinalToolCall = (ev) => {
+				if (ev.succeeded && ev.isFinal && ev.toolCallId && !stopped && !cancelRequested && slot.queue.length === 0 && inFlightPrompts.size === 1) pendingFinalToolCallId = ev.toolCallId;
+			};
 			const trackPrompt = (rpcPromise) => {
 				const seq = ++latestPromptSeq;
 				latestPromptCancelled = false;
@@ -3126,6 +3224,8 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 					});
 					steerDelivery.workingUntil(steerDone);
 					actionCorrelated = false;
+					pendingFinalToolCallId = void 0;
+					endedByFinalSend = false;
 					mcpTracker.reset();
 					activity.resetAssistantText();
 					activity.resetLastStep();
@@ -3153,15 +3253,22 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 						await Promise.allSettled(snapshot);
 					}
 					activeTurn.phase = "closing";
-					if (stopped || latestPromptCancelled) outcome = {
+					if (stopped || latestPromptCancelled && !endedByFinalSend) outcome = {
 						ok: true,
 						stopped: true
 					};
-					else if (promptError !== void 0) outcome = {
-						ok: false,
-						error: promptError instanceof Error ? promptError.message : String(promptError)
-					};
-					else {
+					else if (promptError !== void 0) {
+						if (isAuthRequiredError(promptError)) {
+							bridgePool.recycle(delivery.agent.key);
+							outcome = {
+								ok: false,
+								error: AUTH_REQUIRED_GUIDANCE
+							};
+						} else outcome = {
+							ok: false,
+							error: promptError instanceof Error ? promptError.message : String(promptError)
+						};
+					} else {
 						if (hasMentionTrigger && !mcpTracker.hasAnswered()) {
 							const replyText = activity.getAssistantText().trim();
 							if (replyText.length > 0) {
@@ -3232,6 +3339,7 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 					activePrompt = void 0;
 				}
 				await closeResources();
+				if (isAuthRequiredError(err)) await bridgePool.recycle(delivery.agent.key);
 				releaseSlotOnAbortOrFailure();
 			}
 			throw err;
@@ -3545,12 +3653,35 @@ function buildSopsDirPath(workspace) {
 	const trimmed = workspace.trim().replace(/\/+$/, "");
 	return trimmed ? `${trimmed}/sops` : "sops";
 }
+var MAX_SOP_DEPTH = 4;
+/**
+* Normalizes `host.listFiles` results relative to `resolvedSopsDir` into sorted,
+* deduplicated `.md` paths bounded to `MAX_SOP_DEPTH`.
+*/
+function normalizeListedSopPaths(resolvedSopsDir, listed) {
+	const base = resolvedSopsDir.replace(/\\/g, "/").replace(/\/+$/, "");
+	const prefix = base ? `${base}/` : "";
+	const relativeLines = [];
+	for (const entry of listed) {
+		const full = entry.path.replace(/\\/g, "/");
+		let rel;
+		if (prefix && full.startsWith(prefix)) rel = full.slice(prefix.length);
+		else if (!full.startsWith("/")) rel = full;
+		else continue;
+		const segments = rel.split("/").filter((s) => s.length > 0 && s !== ".");
+		if (segments.length === 0 || segments.length > MAX_SOP_DEPTH) continue;
+		relativeLines.push(segments.join("/"));
+	}
+	return parseSopFileList(relativeLines.join("\n"));
+}
 async function listWorkspaceSops(host, workspace, options) {
 	if (!isValidWorkspace(workspace)) return {
 		exists: false,
 		items: []
 	};
-	if (typeof host?.resolveDirectory !== "function" || typeof host?.spawn !== "function") return {
+	const hasListFiles = typeof host?.listFiles === "function";
+	const hasSpawn = typeof host?.spawn === "function";
+	if (typeof host?.resolveDirectory !== "function" || !hasListFiles && !hasSpawn) return {
 		exists: false,
 		items: []
 	};
@@ -3563,32 +3694,41 @@ async function listWorkspaceSops(host, workspace, options) {
 			items: []
 		};
 	}
-	let stdout = "";
-	let timeout;
-	try {
-		const proc = await host.spawn("list-sops", {
-			cwd: resolvedSopsDir,
-			onStdout: (chunk) => {
-				stdout += chunk;
-			},
-			onStderr: () => {}
-		});
-		const killPromise = new Promise((resolve) => {
-			timeout = setTimeout(() => {
-				proc.kill();
-				resolve(null);
-			}, LIST_SOPS_TIMEOUT_MS);
-		});
-		await Promise.race([proc.exited, killPromise]);
+	let paths = [];
+	if (hasListFiles) try {
+		const listed = await host.listFiles(resolvedSopsDir, { suffix: ".md" });
+		paths = normalizeListedSopPaths(resolvedSopsDir, listed);
 	} catch {
-		return {
-			exists: true,
-			items: []
-		};
-	} finally {
-		if (timeout !== void 0) clearTimeout(timeout);
+		paths = [];
 	}
-	const paths = parseSopFileList(stdout);
+	if (paths.length === 0 && hasSpawn) {
+		let stdout = "";
+		let timeout;
+		try {
+			const proc = await host.spawn("list-sops", {
+				cwd: resolvedSopsDir,
+				onStdout: (chunk) => {
+					stdout += chunk;
+				},
+				onStderr: () => {}
+			});
+			const killPromise = new Promise((resolve) => {
+				timeout = setTimeout(() => {
+					proc.kill();
+					resolve(null);
+				}, LIST_SOPS_TIMEOUT_MS);
+			});
+			await Promise.race([proc.exited, killPromise]);
+			paths = parseSopFileList(stdout);
+		} catch {
+			return {
+				exists: true,
+				items: []
+			};
+		} finally {
+			if (timeout !== void 0) clearTimeout(timeout);
+		}
+	}
 	if (paths.length === 0) return {
 		exists: true,
 		items: []
@@ -3811,6 +3951,7 @@ function registerSopsCompletion(ctx) {
 	conversation.registerCompletion({
 		id: "antigravity-sops",
 		title: "SOPs",
+		endKeys: [],
 		match: ({ text, start, end }) => start === end ? sopsQuery(text, start) : null,
 		component: SopCompletion
 	});
@@ -3935,6 +4076,9 @@ function readEventSectionRecord(body) {
 	try {
 		const parsed = JSON.parse(body.trim());
 		if (isRecord(parsed) && typeof parsed.content === "string") {
+			const isCurrentEvent = typeof parsed.kind === "number" && parsed.author === void 0 && parsed.npub === void 0;
+			const isLegacyEscapedRecord = typeof parsed.author === "string" || typeof parsed.npub === "string";
+			if (!isCurrentEvent && !isLegacyEscapedRecord) return;
 			const pubkey = nonEmptyString(parsed.pubkey);
 			const author = nonEmptyString(parsed.author) ?? nonEmptyString(parsed.display_name) ?? nonEmptyString(parsed.username) ?? nonEmptyString(parsed.npub);
 			return {
@@ -4661,14 +4805,15 @@ function buildConversationRows(input) {
 }
 function createActivityTab(ctx, store, options) {
 	const React = ctx.react;
-	function renderActionButton(label, ariaLabel, onClick) {
-		let HostButton;
+	function readHostUi() {
 		try {
-			HostButton = (ctx.reflect?.get?.("ui"))?.Button;
-		} catch {
-			HostButton = void 0;
-		}
-		if (HostButton) return /* @__PURE__ */ React.createElement(HostButton, {
+			const candidate = ctx.reflect?.get?.("ui");
+			if (candidate && typeof candidate === "object") return candidate;
+		} catch {}
+	}
+	function renderActionButton(label, ariaLabel, onClick) {
+		const HostButton = readHostUi()?.Button;
+		if (typeof HostButton === "function") return /* @__PURE__ */ React.createElement(HostButton, {
 			type: "button",
 			variant: "subtle",
 			size: "sm",
@@ -4681,6 +4826,15 @@ function createActivityTab(ctx, store, options) {
 			"aria-label": ariaLabel,
 			onClick
 		}, label);
+	}
+	function renderTimestampNode(atMs) {
+		if (atMs === void 0 || !Number.isFinite(atMs) || atMs <= 0) return void 0;
+		const HostRelativeTime = readHostUi()?.RelativeTime;
+		if (typeof HostRelativeTime === "function") return /* @__PURE__ */ React.createElement(HostRelativeTime, {
+			time: Math.floor(atMs / 1e3),
+			format: "short"
+		});
+		return formatRowTimestamp(atMs);
 	}
 	function ActivityDirectoryView(props) {
 		const { agent, conversation, initialTranscript, close, openConversation, TranscriptPanel, Subview, useOpenTranscript } = props;
@@ -4707,13 +4861,14 @@ function createActivityTab(ctx, store, options) {
 			openedChannelId: conversation?.channelId
 		});
 		const scope = normalizeConfig(agent.config).scope;
+		const isInvocation = Boolean(conversation?.invocation && conversation.rootId);
 		const here = conversation ? (() => {
 			const threadKey = conversation.rootId ? `${conversation.channelId}/${conversation.rootId}` : void 0;
-			const matched = (threadKey ? rows.find((row) => row.key === threadKey) : void 0) ?? rows.find((row) => row.key === conversation.channelId);
+			const matched = (threadKey ? rows.find((row) => row.key === threadKey) : void 0) ?? (!isInvocation ? rows.find((row) => row.key === conversation.channelId) : void 0);
 			if (matched) return matched;
-			const fallbackRoot = scope === "thread" ? conversation.rootId : void 0;
+			const fallbackRoot = isInvocation || scope === "thread" ? conversation.rootId : void 0;
 			const fallbackKey = fallbackRoot ? `${conversation.channelId}/${fallbackRoot}` : conversation.channelId;
-			const where = options?.getConversationLabel?.(agent.key, fallbackKey) ?? options?.getConversationLabel?.(agent.key, conversation.channelId);
+			const where = options?.getConversationLabel?.(agent.key, fallbackKey) ?? (!isInvocation ? options?.getConversationLabel?.(agent.key, conversation.channelId) : void 0);
 			return {
 				key: fallbackKey,
 				channelId: conversation.channelId,
@@ -4741,6 +4896,112 @@ function createActivityTab(ctx, store, options) {
 				color: "var(--text-secondary, inherit)"
 			}
 		}, /* @__PURE__ */ React.createElement("p", null, PROTECTION_UNAVAILABLE));
+		const hostUi = readHostUi();
+		const HostSettingsGroup = typeof hostUi?.SettingsGroup === "function" ? hostUi.SettingsGroup : void 0;
+		const HostPreferenceRow = typeof hostUi?.PreferenceRow === "function" ? hostUi.PreferenceRow : void 0;
+		const HostEmptyState = typeof hostUi?.EmptyState === "function" ? hostUi.EmptyState : void 0;
+		const renderHereCard = () => {
+			if (!here) return null;
+			const hereTitle = here.hasActivity ? formatActivityRowTitle(here) : "No Antigravity session here yet";
+			const hereTimeNode = here.hasActivity ? renderTimestampNode(here.at) : void 0;
+			const hereSubtitle = here.hasActivity ? here.status && hereTimeNode ? /* @__PURE__ */ React.createElement(React.Fragment, null, here.status, " · Last active ", hereTimeNode) : here.status ? here.status : hereTimeNode ? /* @__PURE__ */ React.createElement(React.Fragment, null, "Last active ", hereTimeNode) : "Antigravity session" : searching ? "Looking for an Antigravity session…" : `One starts when you mention this agent in this ${currentPlaceLabel}.`;
+			const hereAction = here.hasActivity ? renderActionButton("View transcript", `View transcript: ${formatActivityRowTitle(here)}`, () => show(here)) : void 0;
+			if (HostSettingsGroup && HostPreferenceRow) return /* @__PURE__ */ React.createElement(HostSettingsGroup, { layout: "rows" }, /* @__PURE__ */ React.createElement(HostPreferenceRow, {
+				title: hereTitle,
+				subtitle: hereSubtitle,
+				trailing: hereAction
+			}));
+			return /* @__PURE__ */ React.createElement("div", {
+				className: "ui-card",
+				style: { padding: "var(--space-3, 12px)" }
+			}, /* @__PURE__ */ React.createElement("div", { style: {
+				display: "flex",
+				alignItems: "center",
+				justifyContent: "space-between",
+				gap: "var(--space-3, 12px)"
+			} }, /* @__PURE__ */ React.createElement("div", { style: {
+				minWidth: 0,
+				flex: 1
+			} }, /* @__PURE__ */ React.createElement("div", { style: { fontWeight: 600 } }, hereTitle), /* @__PURE__ */ React.createElement("div", { style: {
+				fontSize: "0.85em",
+				color: "var(--text-secondary, inherit)",
+				marginTop: "2px"
+			} }, hereSubtitle)), hereAction ? /* @__PURE__ */ React.createElement("div", { style: {
+				display: "flex",
+				gap: "var(--space-2, 8px)",
+				flexShrink: 0
+			} }, hereAction) : null));
+		};
+		const renderRecentContent = () => {
+			if (recentRows.length === 0) {
+				if (HostEmptyState) return /* @__PURE__ */ React.createElement(HostEmptyState, {
+					title: hydratedState.hydrated ? "No other conversations yet" : "Loading saved conversations…",
+					description: hydratedState.hydrated ? "No other conversations saved in this app yet." : void 0,
+					level: 4
+				});
+				return /* @__PURE__ */ React.createElement("div", {
+					className: "ui-card",
+					style: { padding: "var(--space-3, 12px)" }
+				}, /* @__PURE__ */ React.createElement("p", { style: {
+					margin: 0,
+					color: "var(--text-secondary, inherit)"
+				} }, hydratedState.hydrated ? "No other conversations saved in this app yet." : "Loading saved conversations…"));
+			}
+			if (HostSettingsGroup && HostPreferenceRow) return /* @__PURE__ */ React.createElement(HostSettingsGroup, { layout: "rows" }, recentRows.map((row) => {
+				const rowTitle = formatActivityRowTitle(row);
+				const kindLabel = row.standalone ? "Watch or timer" : row.root ? `Thread ${shortConversationId(row.root)}` : "Channel";
+				const timeNode = renderTimestampNode(row.at);
+				const subtitle = /* @__PURE__ */ React.createElement(React.Fragment, null, kindLabel, row.status ? ` · ${row.status}` : null, timeNode ? /* @__PURE__ */ React.createElement(React.Fragment, null, " · ", timeNode) : null);
+				return /* @__PURE__ */ React.createElement(HostPreferenceRow, {
+					key: row.key,
+					title: rowTitle,
+					subtitle,
+					trailing: /* @__PURE__ */ React.createElement("div", { style: {
+						display: "flex",
+						gap: "var(--space-2, 8px)",
+						flexShrink: 0
+					} }, openConversation && row.channelId ? renderActionButton("Open", `Open conversation: ${rowTitle}`, () => openConversation(row.channelId, row.root)) : null, renderActionButton("View transcript", `View transcript: ${rowTitle}`, () => show(row)))
+				});
+			}));
+			return /* @__PURE__ */ React.createElement("div", {
+				className: "ui-card",
+				style: { padding: "var(--space-3, 12px)" }
+			}, /* @__PURE__ */ React.createElement("ul", { style: {
+				listStyle: "none",
+				margin: 0,
+				padding: 0,
+				display: "flex",
+				flexDirection: "column",
+				gap: "var(--space-3, 12px)"
+			} }, recentRows.map((row) => {
+				const rowTitle = formatActivityRowTitle(row);
+				const subtitleParts = [
+					row.standalone ? "Watch or timer" : row.root ? `Thread ${shortConversationId(row.root)}` : "Channel",
+					row.status,
+					formatRowTimestamp(row.at)
+				].filter(Boolean);
+				return /* @__PURE__ */ React.createElement("li", {
+					key: row.key,
+					style: {
+						display: "flex",
+						alignItems: "center",
+						justifyContent: "space-between",
+						gap: "var(--space-3, 12px)"
+					}
+				}, /* @__PURE__ */ React.createElement("div", { style: {
+					minWidth: 0,
+					flex: 1
+				} }, /* @__PURE__ */ React.createElement("div", { style: { fontWeight: 500 } }, rowTitle), /* @__PURE__ */ React.createElement("div", { style: {
+					fontSize: "0.85em",
+					color: "var(--text-secondary, inherit)",
+					marginTop: "2px"
+				} }, subtitleParts.join(" · "))), /* @__PURE__ */ React.createElement("div", { style: {
+					display: "flex",
+					gap: "var(--space-2, 8px)",
+					flexShrink: 0
+				} }, openConversation && row.channelId ? renderActionButton("Open", `Open conversation: ${rowTitle}`, () => openConversation(row.channelId, row.root)) : null, renderActionButton("View transcript", `View transcript: ${rowTitle}`, () => show(row))));
+			})));
+		};
 		return /* @__PURE__ */ React.createElement("div", {
 			"data-buzz-ui": "",
 			style: {
@@ -4756,26 +5017,7 @@ function createActivityTab(ctx, store, options) {
 			margin: 0,
 			fontSize: "0.875rem",
 			fontWeight: 600
-		} }, `This ${currentPlaceLabel}`), /* @__PURE__ */ React.createElement("div", {
-			className: "ui-card",
-			style: { padding: "var(--space-3, 12px)" }
-		}, /* @__PURE__ */ React.createElement("div", { style: {
-			display: "flex",
-			alignItems: "center",
-			justifyContent: "space-between",
-			gap: "var(--space-3, 12px)"
-		} }, /* @__PURE__ */ React.createElement("div", { style: {
-			minWidth: 0,
-			flex: 1
-		} }, /* @__PURE__ */ React.createElement("div", { style: { fontWeight: 600 } }, here.hasActivity ? formatActivityRowTitle(here) : `No Antigravity session here yet`), /* @__PURE__ */ React.createElement("div", { style: {
-			fontSize: "0.85em",
-			color: "var(--text-secondary, inherit)",
-			marginTop: "2px"
-		} }, here.hasActivity ? [here.status, formatRowTimestamp(here.at) ? `Last active ${formatRowTimestamp(here.at)}` : void 0].filter(Boolean).join(" · ") || "Antigravity session" : searching ? "Looking for an Antigravity session…" : `One starts when you mention this agent in this ${currentPlaceLabel}.`)), here.hasActivity ? /* @__PURE__ */ React.createElement("div", { style: {
-			display: "flex",
-			gap: "var(--space-2, 8px)",
-			flexShrink: 0
-		} }, renderActionButton("View transcript", `View transcript: ${formatActivityRowTitle(here)}`, () => show(here))) : null))) : null, /* @__PURE__ */ React.createElement("section", { style: {
+		} }, `This ${currentPlaceLabel}`), renderHereCard()) : null, /* @__PURE__ */ React.createElement("section", { style: {
 			display: "flex",
 			flexDirection: "column",
 			gap: "var(--space-2, 8px)"
@@ -4783,47 +5025,7 @@ function createActivityTab(ctx, store, options) {
 			margin: 0,
 			fontSize: "0.875rem",
 			fontWeight: 600
-		} }, "Recent conversations"), /* @__PURE__ */ React.createElement("div", {
-			className: "ui-card",
-			style: { padding: "var(--space-3, 12px)" }
-		}, recentRows.length > 0 ? /* @__PURE__ */ React.createElement("ul", { style: {
-			listStyle: "none",
-			margin: 0,
-			padding: 0,
-			display: "flex",
-			flexDirection: "column",
-			gap: "var(--space-3, 12px)"
-		} }, recentRows.map((row) => {
-			const rowTitle = formatActivityRowTitle(row);
-			const subtitleParts = [
-				row.standalone ? "Watch or timer" : row.root ? `Thread ${shortConversationId(row.root)}` : "Channel",
-				row.status,
-				formatRowTimestamp(row.at)
-			].filter(Boolean);
-			return /* @__PURE__ */ React.createElement("li", {
-				key: row.key,
-				style: {
-					display: "flex",
-					alignItems: "center",
-					justifyContent: "space-between",
-					gap: "var(--space-3, 12px)"
-				}
-			}, /* @__PURE__ */ React.createElement("div", { style: {
-				minWidth: 0,
-				flex: 1
-			} }, /* @__PURE__ */ React.createElement("div", { style: { fontWeight: 500 } }, rowTitle), /* @__PURE__ */ React.createElement("div", { style: {
-				fontSize: "0.85em",
-				color: "var(--text-secondary, inherit)",
-				marginTop: "2px"
-			} }, subtitleParts.join(" · "))), /* @__PURE__ */ React.createElement("div", { style: {
-				display: "flex",
-				gap: "var(--space-2, 8px)",
-				flexShrink: 0
-			} }, openConversation && row.channelId ? renderActionButton("Open", `Open conversation: ${rowTitle}`, () => openConversation(row.channelId, row.root)) : null, renderActionButton("View transcript", `View transcript: ${rowTitle}`, () => show(row))));
-		})) : /* @__PURE__ */ React.createElement("p", { style: {
-			margin: 0,
-			color: "var(--text-secondary, inherit)"
-		} }, hydratedState.hydrated ? "No other conversations saved in this app yet." : "Loading saved conversations…"))), selectedRow ? /* @__PURE__ */ React.createElement(Subview, {
+		} }, "Recent conversations"), renderRecentContent()), selectedRow ? /* @__PURE__ */ React.createElement(Subview, {
 			title: formatActivityRowTitle(selectedRow),
 			backLabel: "Back to profile",
 			onBack: back
@@ -4842,11 +5044,12 @@ function createActivityTab(ctx, store, options) {
 			refreshWhileWorking: true,
 			reading: "Loading Antigravity activity…",
 			missing: "No Antigravity turns are stored for this conversation on this computer.",
-			failed: "Could not load Antigravity activity"
+			failed: "Could not load Antigravity activity",
+			openConversation
 		})) : null);
 	}
 	function ActivityLegacyTab(props) {
-		const { agent, initialTranscript } = props;
+		const { agent, initialTranscript, openConversation } = props;
 		const [, setTick] = React.useState(0);
 		const [refreshNonce, setRefreshNonce] = React.useState(0);
 		React.useEffect(() => {
@@ -4890,7 +5093,8 @@ function createActivityTab(ctx, store, options) {
 			refreshWhileWorking: true,
 			reading: "Loading Antigravity activity…",
 			missing: "No Antigravity activity recorded yet.",
-			failed: "Could not load Antigravity activity."
+			failed: "Could not load Antigravity activity.",
+			openConversation
 		});
 	}
 	function ActivityTab(props) {
@@ -5356,9 +5560,41 @@ function createAntigravityUi(deps) {
 			}
 		}), labelText ? /* @__PURE__ */ React.createElement("span", null, labelText) : null);
 	}
-	function UiSelect({ ariaLabel, value, disabled, variant = "field", onChange, children }) {
+	function UiSettingsGroup({ layout = "form", children }) {
+		const ui = readPluginUi(ctx);
+		if (typeof ui?.SettingsGroup === "function") return /* @__PURE__ */ React.createElement(ui.SettingsGroup, { layout }, children);
+		return /* @__PURE__ */ React.createElement("div", {
+			className: "buzz-settings-group",
+			"data-layout": layout
+		}, children);
+	}
+	function UiSwitchPreferenceRow(props) {
+		const ui = readPluginUi(ctx);
+		if (typeof ui?.SwitchPreferenceRow === "function") return /* @__PURE__ */ React.createElement(ui.SwitchPreferenceRow, props);
+		return /* @__PURE__ */ React.createElement("div", { className: "buzz-preference-row" }, /* @__PURE__ */ React.createElement("div", { className: "buzz-preference-row-content" }, /* @__PURE__ */ React.createElement("span", { className: "buzz-preference-row-label" }, props.label), props.description ? /* @__PURE__ */ React.createElement("span", { className: "buzz-preference-row-description" }, props.description) : null), /* @__PURE__ */ React.createElement("div", { className: "buzz-preference-row-trailing" }, /* @__PURE__ */ React.createElement(UiSwitch, {
+			id: props.id,
+			name: props.name,
+			"aria-label": props["aria-label"] ?? props.label,
+			checked: props.checked,
+			disabled: props.disabled,
+			onCheckedChange: props.onCheckedChange
+		})));
+	}
+	function UiSelect({ ariaLabel, label, description, error, value, disabled, variant = "field", options, groups, onChange }) {
+		const ui = readPluginUi(ctx);
+		const resolvedLabel = label ?? ariaLabel;
+		if (typeof ui?.Select === "function") return /* @__PURE__ */ React.createElement(ui.Select, {
+			label: resolvedLabel,
+			value,
+			onValueChange: onChange,
+			...groups ? { groups } : { options },
+			variant,
+			description,
+			error,
+			disabled
+		});
 		const compact = variant === "compact";
-		return /* @__PURE__ */ React.createElement("div", { style: {
+		const selectControl = /* @__PURE__ */ React.createElement("div", { style: {
 			position: "relative",
 			display: compact ? "inline-flex" : "flex",
 			alignItems: "center",
@@ -5366,7 +5602,7 @@ function createAntigravityUi(deps) {
 			maxWidth: "100%"
 		} }, /* @__PURE__ */ React.createElement("select", {
 			className: "buzz-select",
-			"aria-label": ariaLabel,
+			"aria-label": resolvedLabel,
 			value,
 			disabled,
 			onChange: (event) => {
@@ -5389,7 +5625,28 @@ function createAntigravityUi(deps) {
 				cursor: disabled ? "not-allowed" : "pointer",
 				colorScheme: "dark light"
 			}
-		}, children), /* @__PURE__ */ React.createElement(ChevronDown, null));
+		}, groups ? groups.map((group, groupIdx) => group.label ? /* @__PURE__ */ React.createElement("optgroup", {
+			key: `${group.label}-${groupIdx}`,
+			label: group.label
+		}, group.options.map((opt) => /* @__PURE__ */ React.createElement("option", {
+			key: opt.value,
+			value: opt.value,
+			disabled: opt.disabled
+		}, opt.label))) : group.options.map((opt) => /* @__PURE__ */ React.createElement("option", {
+			key: opt.value,
+			value: opt.value,
+			disabled: opt.disabled
+		}, opt.label))) : (options ?? []).map((opt) => /* @__PURE__ */ React.createElement("option", {
+			key: opt.value,
+			value: opt.value,
+			disabled: opt.disabled
+		}, opt.label))), /* @__PURE__ */ React.createElement(ChevronDown, null));
+		if (variant === "field" && label) return /* @__PURE__ */ React.createElement(UiField, {
+			label,
+			description,
+			error
+		}, selectControl);
+		return selectControl;
 	}
 	function ReadinessHint({ snap, openSettings, compact = false }) {
 		if (snap.readiness === "ready") return null;
@@ -5411,6 +5668,28 @@ function createAntigravityUi(deps) {
 			size: "sm",
 			onClick: openSettings
 		}, "Set up Antigravity") : null);
+		const actions = snap.readiness === "attention" ? /* @__PURE__ */ React.createElement("div", { style: {
+			display: "flex",
+			gap: "var(--space-2, 8px)",
+			flexWrap: "wrap"
+		} }, openSettings ? /* @__PURE__ */ React.createElement(UiButton, {
+			variant: "subtle",
+			size: "sm",
+			onClick: openSettings
+		}, "Antigravity setup") : null, /* @__PURE__ */ React.createElement(UiButton, {
+			variant: "ghost",
+			size: "sm",
+			onClick: () => {
+				provider.check();
+			}
+		}, "Recheck")) : void 0;
+		const ui = readPluginUi(ctx);
+		if (typeof ui?.EmptyState === "function") return /* @__PURE__ */ React.createElement(ui.EmptyState, {
+			title,
+			description,
+			action: actions,
+			level: 4
+		});
 		return /* @__PURE__ */ React.createElement("div", {
 			role: "status",
 			style: {
@@ -5431,56 +5710,69 @@ function createAntigravityUi(deps) {
 				color: "var(--text-subtle, inherit)",
 				fontSize: "13px"
 			}
-		}, description), snap.readiness === "attention" ? /* @__PURE__ */ React.createElement("div", { style: {
-			display: "flex",
-			gap: "var(--space-2, 8px)",
-			flexWrap: "wrap"
-		} }, openSettings ? /* @__PURE__ */ React.createElement(UiButton, {
-			variant: "subtle",
-			size: "sm",
-			onClick: openSettings
-		}, "Antigravity setup") : null, /* @__PURE__ */ React.createElement(UiButton, {
-			variant: "ghost",
-			size: "sm",
-			onClick: () => {
-				provider.check();
-			}
-		}, "Recheck")) : null);
+		}, description), actions ?? null);
 	}
-	function ModelSelect({ catalog, loading, value, disabled, variant = "field", onSelect }) {
+	function ModelSelect({ catalog, loading, value, disabled, label, variant = "field", onSelect }) {
 		const trimmed = value.trim();
 		const defaultModel = catalog.models.find((m) => m.id === catalog.current) ?? catalog.models[0];
 		const defaultLabel = defaultModel ? `${defaultModel.label} · Default` : loading ? "Loading models…" : "Default";
 		const hasCustomValue = trimmed.length > 0 && !catalog.models.some((m) => m.id === trimmed);
+		const leadingOptions = [{
+			value: "",
+			label: defaultLabel
+		}, ...hasCustomValue ? [{
+			value: trimmed,
+			label: trimmed
+		}] : []];
+		const families = groupModelsByFamily(catalog.models);
+		const groups = families.length > 1 ? [{
+			label: "",
+			options: leadingOptions
+		}, ...families.map(([familyName, familyModels]) => ({
+			label: familyName,
+			separator: true,
+			options: familyModels.map((m) => ({
+				value: m.id,
+				label: m.label
+			}))
+		}))] : void 0;
+		const flatOptions = [...leadingOptions, ...catalog.models.map((m) => ({
+			value: m.id,
+			label: m.label
+		}))];
 		return /* @__PURE__ */ React.createElement(UiSelect, {
-			ariaLabel: "Model",
+			ariaLabel: label ?? "Model",
+			label,
 			value: trimmed,
 			disabled,
 			variant,
+			...groups ? { groups } : { options: flatOptions },
 			onChange: onSelect
-		}, /* @__PURE__ */ React.createElement("option", { value: "" }, defaultLabel), hasCustomValue ? /* @__PURE__ */ React.createElement("option", { value: trimmed }, trimmed) : null, catalog.models.map((m) => /* @__PURE__ */ React.createElement("option", {
-			key: m.id,
-			value: m.id
-		}, m.label)));
+		});
 	}
-	function ThinkingSelect({ catalog, selectedModelId, value, disabled, variant = "field", onSelect }) {
+	function ThinkingSelect({ catalog, selectedModelId, value, disabled, label, variant = "field", onSelect }) {
 		const routeSelected = isRouteModel(selectedModelId);
 		const selectedModel = routeSelected ? void 0 : findSelectedModel(catalog, selectedModelId);
 		const efforts = selectedModel?.efforts ?? [];
 		const trimmed = value.trim();
 		const effectiveValue = !routeSelected && efforts.some((e) => e.id === trimmed) ? trimmed : "";
 		const defaultEffort = selectedModel?.effort ? efforts.find((e) => e.id === selectedModel.effort) : void 0;
-		const defaultLabel = routeSelected ? "Automatic" : efforts.length === 0 ? selectedModel ? "Automatic" : "Default" : defaultEffort ? `${defaultEffort.label} · Default` : "Automatic";
+		const options = [{
+			value: "",
+			label: routeSelected ? "Automatic" : efforts.length === 0 ? selectedModel ? "Automatic" : "Default" : defaultEffort ? `${defaultEffort.label} · Default` : "Automatic"
+		}, ...efforts.map((effort) => ({
+			value: effort.id,
+			label: effort.label
+		}))];
 		return /* @__PURE__ */ React.createElement(UiSelect, {
-			ariaLabel: "Thinking level",
+			ariaLabel: label ?? "Thinking level",
+			label,
 			value: effectiveValue,
 			disabled: Boolean(disabled || routeSelected || efforts.length === 0),
 			variant,
+			options,
 			onChange: onSelect
-		}, /* @__PURE__ */ React.createElement("option", { value: "" }, defaultLabel), efforts.map((effort) => /* @__PURE__ */ React.createElement("option", {
-			key: effort.id,
-			value: effort.id
-		}, effort.label)));
+		});
 	}
 	function CreateModel(props) {
 		const config = readEditableConfig(props.config);
@@ -5586,9 +5878,10 @@ function createAntigravityUi(deps) {
 			status: agentsMd.status,
 			checking: agentsMd.checking,
 			showPreview: false
-		})), /* @__PURE__ */ React.createElement("div", { className: "buzz-preference-row" }, /* @__PURE__ */ React.createElement("div", { className: "buzz-preference-row-content" }, /* @__PURE__ */ React.createElement("span", { className: "buzz-preference-row-label" }, "Minimal Buzz prompt"), /* @__PURE__ */ React.createElement("span", { className: "buzz-preference-row-description" }, MINIMAL_PROMPT_DESCRIPTION)), /* @__PURE__ */ React.createElement("div", { className: "buzz-preference-row-trailing" }, /* @__PURE__ */ React.createElement(UiSwitch, {
+		})), /* @__PURE__ */ React.createElement(UiSettingsGroup, { layout: "rows" }, /* @__PURE__ */ React.createElement(UiSwitchPreferenceRow, {
 			name: "minimal-prompt",
-			"aria-label": "Minimal Buzz prompt",
+			label: "Minimal Buzz prompt",
+			description: MINIMAL_PROMPT_DESCRIPTION,
 			checked: config.minimalPrompt,
 			disabled: props.disabled,
 			onCheckedChange: (checked) => {
@@ -5597,9 +5890,10 @@ function createAntigravityUi(deps) {
 					minimalPrompt: checked
 				});
 			}
-		}))), /* @__PURE__ */ React.createElement("div", { className: "buzz-preference-row" }, /* @__PURE__ */ React.createElement("div", { className: "buzz-preference-row-content" }, /* @__PURE__ */ React.createElement("span", { className: "buzz-preference-row-label" }, "Skip default agy customizations"), /* @__PURE__ */ React.createElement("span", { className: "buzz-preference-row-description" }, SKIP_DEFAULT_CUSTOMIZATIONS_DESCRIPTION)), /* @__PURE__ */ React.createElement("div", { className: "buzz-preference-row-trailing" }, /* @__PURE__ */ React.createElement(UiSwitch, {
+		}), /* @__PURE__ */ React.createElement(UiSwitchPreferenceRow, {
 			name: "skip-default-customizations",
-			"aria-label": "Skip default agy customizations",
+			label: "Skip default agy customizations",
+			description: SKIP_DEFAULT_CUSTOMIZATIONS_DESCRIPTION,
 			checked: !config.includeDefaultCustomizations,
 			disabled: props.disabled,
 			onCheckedChange: (checked) => {
@@ -5608,9 +5902,10 @@ function createAntigravityUi(deps) {
 					includeDefaultCustomizations: !checked
 				});
 			}
-		}))), /* @__PURE__ */ React.createElement("div", { className: "buzz-preference-row" }, /* @__PURE__ */ React.createElement("div", { className: "buzz-preference-row-content" }, /* @__PURE__ */ React.createElement("span", { className: "buzz-preference-row-label" }, "Sandbox (--sandbox)"), /* @__PURE__ */ React.createElement("span", { className: "buzz-preference-row-description" }, SANDBOX_DESCRIPTION)), /* @__PURE__ */ React.createElement("div", { className: "buzz-preference-row-trailing" }, /* @__PURE__ */ React.createElement(UiSwitch, {
+		}), /* @__PURE__ */ React.createElement(UiSwitchPreferenceRow, {
 			name: "sandbox",
-			"aria-label": "Sandbox (--sandbox)",
+			label: "Sandbox (--sandbox)",
+			description: SANDBOX_DESCRIPTION,
 			checked: config.sandbox,
 			disabled: props.disabled,
 			onCheckedChange: (checked) => {
@@ -5619,7 +5914,7 @@ function createAntigravityUi(deps) {
 					sandbox: checked
 				});
 			}
-		}))), /* @__PURE__ */ React.createElement(UiField, {
+		})), /* @__PURE__ */ React.createElement(UiField, {
 			label: "Instructions",
 			optional: true
 		}, /* @__PURE__ */ React.createElement("textarea", {
@@ -5642,7 +5937,7 @@ function createAntigravityUi(deps) {
 		})));
 	}
 	function SettingsTab(props) {
-		const { agent, save, settingsHost, settingsSection, settingsContent } = props;
+		const { agent, save, settingsHost, settingsSection } = props;
 		const savedConfig = normalizeConfig(agent.config);
 		const snap = useProviderSnapshot({ skipAutoCheck: Boolean(agent.protection) });
 		const [draft, setDraft] = React.useState(() => {
@@ -5794,10 +6089,8 @@ function createAntigravityUi(deps) {
 			className: "buzz-field-error",
 			role: "alert",
 			style: { margin: 0 }
-		}, PROTECTION_UNAVAILABLE) : /* @__PURE__ */ React.createElement(ReadinessHint, { snap }), showIdentity ? /* @__PURE__ */ React.createElement("div", {
-			className: "buzz-settings-group",
-			"data-layout": "form"
-		}, settingsHost?.typeControl ? settingsHost.typeControl(dirty) : null, /* @__PURE__ */ React.createElement(UiField, { label: "Model" }, /* @__PURE__ */ React.createElement(ModelSelect, {
+		}, PROTECTION_UNAVAILABLE) : /* @__PURE__ */ React.createElement(ReadinessHint, { snap }), showIdentity ? /* @__PURE__ */ React.createElement(UiSettingsGroup, { layout: "form" }, settingsHost?.typeControl ? settingsHost.typeControl(dirty) : null, /* @__PURE__ */ React.createElement(ModelSelect, {
+			label: "Model",
 			catalog,
 			loading: modelsLoading,
 			value: draft.model,
@@ -5809,7 +6102,8 @@ function createAntigravityUi(deps) {
 					effort: nextEffort
 				});
 			}
-		})), /* @__PURE__ */ React.createElement(UiField, { label: "Thinking" }, /* @__PURE__ */ React.createElement(ThinkingSelect, {
+		}), /* @__PURE__ */ React.createElement(ThinkingSelect, {
+			label: "Thinking",
 			catalog,
 			selectedModelId: draft.model,
 			value: draft.effort,
@@ -5817,7 +6111,7 @@ function createAntigravityUi(deps) {
 			onSelect: (nextEffortId) => {
 				updateDraft({ effort: nextEffortId });
 			}
-		})), /* @__PURE__ */ React.createElement(UiField, {
+		}), /* @__PURE__ */ React.createElement(UiField, {
 			label: "Instructions",
 			optional: true,
 			description: "System instructions appended on every Turn alongside <pwd>/AGENTS.md."
@@ -5835,10 +6129,7 @@ function createAntigravityUi(deps) {
 			onChange: (event) => {
 				updateDraft({ instructions: event.target.value });
 			}
-		}))) : null, showRuntime ? /* @__PURE__ */ React.createElement("div", {
-			className: "buzz-settings-group",
-			"data-layout": "form"
-		}, /* @__PURE__ */ React.createElement(UiField, {
+		}))) : null, showRuntime ? /* @__PURE__ */ React.createElement(UiSettingsGroup, { layout: "form" }, /* @__PURE__ */ React.createElement(UiField, {
 			label: "Workspace directory (pwd)",
 			description: "Local working directory for agy acp (absolute path or ~/...). Changing it starts fresh sessions tied to that directory's AGENTS.md.",
 			error: workspaceValid ? void 0 : WORKSPACE_ERROR_TEXT
@@ -5855,45 +6146,54 @@ function createAntigravityUi(deps) {
 			status: agentsMd.status,
 			checking: agentsMd.checking,
 			showPreview: true
-		})), /* @__PURE__ */ React.createElement(UiField, {
-			label: "Session scope",
-			description: "Determines whether each thread or each channel keeps its own Antigravity ACP session."
-		}, /* @__PURE__ */ React.createElement(UiSelect, {
+		})), /* @__PURE__ */ React.createElement(UiSelect, {
 			ariaLabel: "Session scope",
+			label: "Session scope",
+			description: "Determines whether each thread or each channel keeps its own Antigravity ACP session.",
 			value: draft.scope,
 			disabled: saving,
+			options: [{
+				value: "thread",
+				label: "One session per thread"
+			}, {
+				value: "channel",
+				label: "One session per channel"
+			}],
 			onChange: (value) => {
 				updateDraft({ scope: value === "channel" ? "channel" : "thread" });
 			}
-		}, /* @__PURE__ */ React.createElement("option", { value: "thread" }, "One session per thread"), /* @__PURE__ */ React.createElement("option", { value: "channel" }, "One session per channel"))), /* @__PURE__ */ React.createElement("div", { className: "buzz-preference-row" }, /* @__PURE__ */ React.createElement("div", { className: "buzz-preference-row-content" }, /* @__PURE__ */ React.createElement("span", { className: "buzz-preference-row-label" }, "Minimal Buzz prompt"), /* @__PURE__ */ React.createElement("span", { className: "buzz-preference-row-description" }, MINIMAL_PROMPT_DESCRIPTION)), /* @__PURE__ */ React.createElement("div", { className: "buzz-preference-row-trailing" }, /* @__PURE__ */ React.createElement(UiSwitch, {
+		}), /* @__PURE__ */ React.createElement(UiSwitchPreferenceRow, {
 			name: "minimal-prompt",
-			"aria-label": "Minimal Buzz prompt",
+			label: "Minimal Buzz prompt",
+			description: MINIMAL_PROMPT_DESCRIPTION,
 			checked: draft.minimalPrompt,
 			disabled: saving,
 			onCheckedChange: (checked) => {
 				updateDraft({ minimalPrompt: checked });
 			}
-		}))), /* @__PURE__ */ React.createElement("div", { className: "buzz-preference-row" }, /* @__PURE__ */ React.createElement("div", { className: "buzz-preference-row-content" }, /* @__PURE__ */ React.createElement("span", { className: "buzz-preference-row-label" }, "Skip default agy customizations"), /* @__PURE__ */ React.createElement("span", { className: "buzz-preference-row-description" }, SKIP_DEFAULT_CUSTOMIZATIONS_DESCRIPTION)), /* @__PURE__ */ React.createElement("div", { className: "buzz-preference-row-trailing" }, /* @__PURE__ */ React.createElement(UiSwitch, {
+		}), /* @__PURE__ */ React.createElement(UiSwitchPreferenceRow, {
 			name: "skip-default-customizations",
-			"aria-label": "Skip default agy customizations",
+			label: "Skip default agy customizations",
+			description: SKIP_DEFAULT_CUSTOMIZATIONS_DESCRIPTION,
 			checked: !draft.includeDefaultCustomizations,
 			disabled: saving,
 			onCheckedChange: (checked) => {
 				updateDraft({ includeDefaultCustomizations: !checked });
 			}
-		}))), /* @__PURE__ */ React.createElement("div", { className: "buzz-preference-row" }, /* @__PURE__ */ React.createElement("div", { className: "buzz-preference-row-content" }, /* @__PURE__ */ React.createElement("span", { className: "buzz-preference-row-label" }, "Sandbox (--sandbox)"), /* @__PURE__ */ React.createElement("span", { className: "buzz-preference-row-description" }, SANDBOX_DESCRIPTION)), /* @__PURE__ */ React.createElement("div", { className: "buzz-preference-row-trailing" }, /* @__PURE__ */ React.createElement(UiSwitch, {
+		}), /* @__PURE__ */ React.createElement(UiSwitchPreferenceRow, {
 			name: "sandbox",
-			"aria-label": "Sandbox (--sandbox)",
+			label: "Sandbox (--sandbox)",
+			description: SANDBOX_DESCRIPTION,
 			checked: draft.sandbox,
 			disabled: saving,
 			onCheckedChange: (checked) => {
 				updateDraft({ sandbox: checked });
 			}
-		}))), fullAccess ? /* @__PURE__ */ React.createElement("p", {
+		}), fullAccess ? /* @__PURE__ */ React.createElement("p", {
 			className: "buzz-field-description",
 			role: "status",
 			style: { margin: 0 }
-		}, FULL_ACCESS_NOTICE) : null, settingsContent ?? null) : null, saveError ? /* @__PURE__ */ React.createElement("p", {
+		}, FULL_ACCESS_NOTICE) : null) : null, saveError ? /* @__PURE__ */ React.createElement("p", {
 			className: "buzz-field-error",
 			role: "alert",
 			style: { margin: 0 }
@@ -6056,6 +6356,85 @@ function createAntigravityUi(deps) {
 			setOpen(true);
 		};
 		const activeModel = activeModelId ? activeFamilyModels.find((m) => m.id === activeModelId) ?? null : null;
+		const hostUi = readPluginUi(ctx);
+		const HostMenu = typeof hostUi?.Menu === "function" && hostUi.menuItemKinds === true ? hostUi.Menu : void 0;
+		if (HostMenu) {
+			const menuItems = [
+				...families.map(([familyName, familyModels]) => ({
+					kind: "submenu",
+					label: familyName,
+					items: familyModels.map((model) => {
+						if (model.efforts.length > 0) {
+							const currentRadioValue = defaults.model === model.id ? defaults.effort : "__unselected__";
+							return {
+								kind: "submenu",
+								label: model.label,
+								items: [{
+									kind: "radio",
+									"aria-label": `${model.label} thinking`,
+									value: currentRadioValue,
+									onValueChange: (effortValue) => {
+										persist({
+											model: model.id,
+											effort: effortValue
+										});
+									},
+									options: [{
+										value: "",
+										label: "Automatic"
+									}, ...model.efforts.map((level) => ({
+										value: level.id,
+										label: level.label
+									}))]
+								}]
+							};
+						}
+						return {
+							kind: "action",
+							label: model.label,
+							onSelect: () => {
+								persist({
+									model: model.id,
+									effort: ""
+								});
+							}
+						};
+					})
+				})),
+				...families.length > 0 ? [{ kind: "separator" }] : [],
+				{
+					kind: "action",
+					label: "Use Antigravity default",
+					onSelect: () => persist(EMPTY_DEFAULTS)
+				},
+				{
+					kind: "action",
+					label: "Edit configuration",
+					onSelect: () => onConfigure()
+				}
+			];
+			const triggerLabel = [
+				modelText,
+				suffixText,
+				effortText
+			].filter(Boolean).join(" ");
+			return /* @__PURE__ */ React.createElement("div", {
+				"data-buzz-ui": "",
+				style: {
+					display: "inline-flex",
+					alignItems: "center",
+					gap: "var(--space-2, 8px)"
+				}
+			}, /* @__PURE__ */ React.createElement(HostMenu, {
+				label: triggerLabel,
+				"aria-label": `Antigravity default model: ${modelText}${suffixText ? ` ${suffixText}` : ""}${effortText ? `, ${effortText}` : ""}`,
+				align: "end",
+				items: menuItems
+			}), saveError ? /* @__PURE__ */ React.createElement("span", {
+				role: "alert",
+				className: "buzz-field-error"
+			}, saveError) : null);
+		}
 		const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
 		const vh = typeof window !== "undefined" ? window.innerHeight : 800;
 		const popupWidth = 220;
@@ -6316,7 +6695,8 @@ function createAntigravityUi(deps) {
 				flexDirection: "column",
 				gap: "var(--space-4, 16px)"
 			}
-		}, /* @__PURE__ */ React.createElement(UiField, { label: "Default model" }, /* @__PURE__ */ React.createElement(ModelSelect, {
+		}, /* @__PURE__ */ React.createElement(ModelSelect, {
+			label: "Default model",
 			catalog,
 			loading: modelsLoading,
 			value: draft.model,
@@ -6328,7 +6708,8 @@ function createAntigravityUi(deps) {
 					effort: nextEffort
 				});
 			}
-		})), /* @__PURE__ */ React.createElement(UiField, { label: "Default thinking" }, /* @__PURE__ */ React.createElement(ThinkingSelect, {
+		}), /* @__PURE__ */ React.createElement(ThinkingSelect, {
+			label: "Default thinking",
 			catalog,
 			selectedModelId: draft.model,
 			value: draft.effort,
@@ -6339,7 +6720,7 @@ function createAntigravityUi(deps) {
 					effort: nextEffortId
 				});
 			}
-		})), /* @__PURE__ */ React.createElement("p", {
+		}), /* @__PURE__ */ React.createElement("p", {
 			role: "status",
 			style: {
 				margin: 0,
@@ -6458,6 +6839,7 @@ function apply(ctx) {
 		description: "Local Google Antigravity (agy acp) coding agent tied to a per-agent workspace directory and custom AGENTS.md.",
 		icon: AntigravityIcon,
 		supportsGuardedWake: true,
+		conversationAddsAttention: true,
 		resumes: true,
 		invocationRouting: true,
 		conversationFolders: true,

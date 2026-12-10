@@ -238,6 +238,17 @@ function readEventSectionRecord(
   try {
     const parsed = JSON.parse(body.trim()) as unknown;
     if (isRecord(parsed) && typeof parsed.content === "string") {
+      // Buzz 1.0.14+ sends bare Nostr events (`kind` number, no `author`/`npub`);
+      // older escaped records carry `author` or `npub` alongside `content`.
+      const isCurrentEvent =
+        typeof parsed.kind === "number" &&
+        parsed.author === undefined &&
+        parsed.npub === undefined;
+      const isLegacyEscapedRecord =
+        typeof parsed.author === "string" || typeof parsed.npub === "string";
+      if (!isCurrentEvent && !isLegacyEscapedRecord) {
+        return undefined;
+      }
       const pubkey = nonEmptyString(parsed.pubkey);
       const author =
         nonEmptyString(parsed.author) ??
@@ -1334,21 +1345,25 @@ export function createActivityTab(
 ): AgentTab<AntigravityConfig> {
   const React = ctx.react;
 
+  function readHostUi() {
+    try {
+      const candidate = ctx.reflect?.get?.("ui");
+      if (candidate && typeof candidate === "object") {
+        return candidate as Partial<NonNullable<Context["ui"]>>;
+      }
+    } catch {
+      // Fall back to plain elements when ctx.reflect.get("ui") is unavailable.
+    }
+    return undefined;
+  }
+
   function renderActionButton(
     label: string,
     ariaLabel: string,
     onClick: () => void,
   ) {
-    let HostButton: ((props: Record<string, unknown>) => ReactElement) | undefined;
-    try {
-      const ui = ctx.reflect?.get?.("ui") as
-        | { Button?: (props: Record<string, unknown>) => ReactElement }
-        | undefined;
-      HostButton = ui?.Button;
-    } catch {
-      HostButton = undefined;
-    }
-    if (HostButton) {
+    const HostButton = readHostUi()?.Button;
+    if (typeof HostButton === "function") {
       return (
         <HostButton
           type="button"
@@ -1371,6 +1386,15 @@ export function createActivityTab(
         {label}
       </button>
     );
+  }
+
+  function renderTimestampNode(atMs: number | undefined): string | ReactElement | undefined {
+    if (atMs === undefined || !Number.isFinite(atMs) || atMs <= 0) return undefined;
+    const HostRelativeTime = readHostUi()?.RelativeTime;
+    if (typeof HostRelativeTime === "function") {
+      return <HostRelativeTime time={Math.floor(atMs / 1000)} format="short" />;
+    }
+    return formatRowTimestamp(atMs);
   }
 
   function ActivityDirectoryView(
@@ -1421,6 +1445,7 @@ export function createActivityTab(
     });
 
     const scope = normalizeConfig(agent.config).scope;
+    const isInvocation = Boolean(conversation?.invocation && conversation.rootId);
     const here: ActivityConversationRow | undefined = conversation
       ? (() => {
           const threadKey = conversation.rootId
@@ -1428,15 +1453,18 @@ export function createActivityTab(
             : undefined;
           const matched =
             (threadKey ? rows.find((row) => row.key === threadKey) : undefined) ??
-            rows.find((row) => row.key === conversation.channelId);
+            (!isInvocation ? rows.find((row) => row.key === conversation.channelId) : undefined);
           if (matched) return matched;
-          const fallbackRoot = scope === "thread" ? conversation.rootId : undefined;
+          const fallbackRoot =
+            isInvocation || scope === "thread" ? conversation.rootId : undefined;
           const fallbackKey = fallbackRoot
             ? `${conversation.channelId}/${fallbackRoot}`
             : conversation.channelId;
           const where =
             options?.getConversationLabel?.(agent.key, fallbackKey) ??
-            options?.getConversationLabel?.(agent.key, conversation.channelId);
+            (!isInvocation
+              ? options?.getConversationLabel?.(agent.key, conversation.channelId)
+              : undefined);
           return {
             key: fallbackKey,
             channelId: conversation.channelId,
@@ -1491,6 +1519,237 @@ export function createActivityTab(
       );
     }
 
+    const hostUi = readHostUi();
+    const HostSettingsGroup =
+      typeof hostUi?.SettingsGroup === "function" ? hostUi.SettingsGroup : undefined;
+    const HostPreferenceRow =
+      typeof hostUi?.PreferenceRow === "function" ? hostUi.PreferenceRow : undefined;
+    const HostEmptyState =
+      typeof hostUi?.EmptyState === "function" ? hostUi.EmptyState : undefined;
+
+    const renderHereCard = () => {
+      if (!here) return null;
+      const hereTitle = here.hasActivity
+        ? formatActivityRowTitle(here)
+        : "No Antigravity session here yet";
+      const hereTimeNode = here.hasActivity ? renderTimestampNode(here.at) : undefined;
+      const hereSubtitle = here.hasActivity ? (
+        here.status && hereTimeNode ? (
+          <>
+            {here.status} · Last active {hereTimeNode}
+          </>
+        ) : here.status ? (
+          here.status
+        ) : hereTimeNode ? (
+          <>Last active {hereTimeNode}</>
+        ) : (
+          "Antigravity session"
+        )
+      ) : searching ? (
+        "Looking for an Antigravity session…"
+      ) : (
+        `One starts when you mention this agent in this ${currentPlaceLabel}.`
+      );
+      const hereAction = here.hasActivity
+        ? renderActionButton(
+            "View transcript",
+            `View transcript: ${formatActivityRowTitle(here)}`,
+            () => show(here),
+          )
+        : undefined;
+
+      if (HostSettingsGroup && HostPreferenceRow) {
+        return (
+          <HostSettingsGroup layout="rows">
+            <HostPreferenceRow
+              title={hereTitle}
+              subtitle={hereSubtitle}
+              trailing={hereAction}
+            />
+          </HostSettingsGroup>
+        );
+      }
+
+      return (
+        <div className="ui-card" style={{ padding: "var(--space-3, 12px)" }}>
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: "var(--space-3, 12px)",
+            }}
+          >
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <div style={{ fontWeight: 600 }}>{hereTitle}</div>
+              <div
+                style={{
+                  fontSize: "0.85em",
+                  color: "var(--text-secondary, inherit)",
+                  marginTop: "2px",
+                }}
+              >
+                {hereSubtitle}
+              </div>
+            </div>
+            {hereAction ? (
+              <div style={{ display: "flex", gap: "var(--space-2, 8px)", flexShrink: 0 }}>
+                {hereAction}
+              </div>
+            ) : null}
+          </div>
+        </div>
+      );
+    };
+
+    const renderRecentContent = () => {
+      if (recentRows.length === 0) {
+        if (HostEmptyState) {
+          return (
+            <HostEmptyState
+              title={
+                hydratedState.hydrated
+                  ? "No other conversations yet"
+                  : "Loading saved conversations…"
+              }
+              description={
+                hydratedState.hydrated
+                  ? "No other conversations saved in this app yet."
+                  : undefined
+              }
+              level={4}
+            />
+          );
+        }
+        return (
+          <div className="ui-card" style={{ padding: "var(--space-3, 12px)" }}>
+            <p
+              style={{
+                margin: 0,
+                color: "var(--text-secondary, inherit)",
+              }}
+            >
+              {hydratedState.hydrated
+                ? "No other conversations saved in this app yet."
+                : "Loading saved conversations…"}
+            </p>
+          </div>
+        );
+      }
+
+      if (HostSettingsGroup && HostPreferenceRow) {
+        return (
+          <HostSettingsGroup layout="rows">
+            {recentRows.map((row) => {
+              const rowTitle = formatActivityRowTitle(row);
+              const kindLabel = row.standalone
+                ? "Watch or timer"
+                : row.root
+                  ? `Thread ${shortConversationId(row.root)}`
+                  : "Channel";
+              const timeNode = renderTimestampNode(row.at);
+              const subtitle = (
+                <>
+                  {kindLabel}
+                  {row.status ? ` · ${row.status}` : null}
+                  {timeNode ? <> · {timeNode}</> : null}
+                </>
+              );
+              return (
+                <HostPreferenceRow
+                  key={row.key}
+                  title={rowTitle}
+                  subtitle={subtitle}
+                  trailing={
+                    <div style={{ display: "flex", gap: "var(--space-2, 8px)", flexShrink: 0 }}>
+                      {openConversation && row.channelId
+                        ? renderActionButton(
+                            "Open",
+                            `Open conversation: ${rowTitle}`,
+                            () => openConversation(row.channelId!, row.root),
+                          )
+                        : null}
+                      {renderActionButton(
+                        "View transcript",
+                        `View transcript: ${rowTitle}`,
+                        () => show(row),
+                      )}
+                    </div>
+                  }
+                />
+              );
+            })}
+          </HostSettingsGroup>
+        );
+      }
+
+      return (
+        <div className="ui-card" style={{ padding: "var(--space-3, 12px)" }}>
+          <ul
+            style={{
+              listStyle: "none",
+              margin: 0,
+              padding: 0,
+              display: "flex",
+              flexDirection: "column",
+              gap: "var(--space-3, 12px)",
+            }}
+          >
+            {recentRows.map((row) => {
+              const rowTitle = formatActivityRowTitle(row);
+              const subtitleParts = [
+                row.standalone
+                  ? "Watch or timer"
+                  : row.root
+                    ? `Thread ${shortConversationId(row.root)}`
+                    : "Channel",
+                row.status,
+                formatRowTimestamp(row.at),
+              ].filter(Boolean);
+              return (
+                <li
+                  key={row.key}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: "var(--space-3, 12px)",
+                  }}
+                >
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div style={{ fontWeight: 500 }}>{rowTitle}</div>
+                    <div
+                      style={{
+                        fontSize: "0.85em",
+                        color: "var(--text-secondary, inherit)",
+                        marginTop: "2px",
+                      }}
+                    >
+                      {subtitleParts.join(" · ")}
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", gap: "var(--space-2, 8px)", flexShrink: 0 }}>
+                    {openConversation && row.channelId
+                      ? renderActionButton(
+                          "Open",
+                          `Open conversation: ${rowTitle}`,
+                          () => openConversation(row.channelId!, row.root),
+                        )
+                      : null}
+                    {renderActionButton(
+                      "View transcript",
+                      `View transcript: ${rowTitle}`,
+                      () => show(row),
+                    )}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      );
+    };
+
     return (
       <div
         data-buzz-ui=""
@@ -1511,53 +1770,7 @@ export function createActivityTab(
             <h3 style={{ margin: 0, fontSize: "0.875rem", fontWeight: 600 }}>
               {`This ${currentPlaceLabel}`}
             </h3>
-            <div className="ui-card" style={{ padding: "var(--space-3, 12px)" }}>
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: "var(--space-3, 12px)",
-                }}
-              >
-                <div style={{ minWidth: 0, flex: 1 }}>
-                  <div style={{ fontWeight: 600 }}>
-                    {here.hasActivity
-                      ? formatActivityRowTitle(here)
-                      : `No Antigravity session here yet`}
-                  </div>
-                  <div
-                    style={{
-                      fontSize: "0.85em",
-                      color: "var(--text-secondary, inherit)",
-                      marginTop: "2px",
-                    }}
-                  >
-                    {here.hasActivity
-                      ? [
-                          here.status,
-                          formatRowTimestamp(here.at)
-                            ? `Last active ${formatRowTimestamp(here.at)}`
-                            : undefined,
-                        ]
-                          .filter(Boolean)
-                          .join(" · ") || "Antigravity session"
-                      : searching
-                        ? "Looking for an Antigravity session…"
-                        : `One starts when you mention this agent in this ${currentPlaceLabel}.`}
-                  </div>
-                </div>
-                {here.hasActivity ? (
-                  <div style={{ display: "flex", gap: "var(--space-2, 8px)", flexShrink: 0 }}>
-                    {renderActionButton(
-                      "View transcript",
-                      `View transcript: ${formatActivityRowTitle(here)}`,
-                      () => show(here),
-                    )}
-                  </div>
-                ) : null}
-              </div>
-            </div>
+            {renderHereCard()}
           </section>
         ) : null}
 
@@ -1571,82 +1784,7 @@ export function createActivityTab(
           <h3 style={{ margin: 0, fontSize: "0.875rem", fontWeight: 600 }}>
             Recent conversations
           </h3>
-          <div className="ui-card" style={{ padding: "var(--space-3, 12px)" }}>
-            {recentRows.length > 0 ? (
-              <ul
-                style={{
-                  listStyle: "none",
-                  margin: 0,
-                  padding: 0,
-                  display: "flex",
-                  flexDirection: "column",
-                  gap: "var(--space-3, 12px)",
-                }}
-              >
-                {recentRows.map((row) => {
-                  const rowTitle = formatActivityRowTitle(row);
-                  const subtitleParts = [
-                    row.standalone
-                      ? "Watch or timer"
-                      : row.root
-                        ? `Thread ${shortConversationId(row.root)}`
-                        : "Channel",
-                    row.status,
-                    formatRowTimestamp(row.at),
-                  ].filter(Boolean);
-                  return (
-                    <li
-                      key={row.key}
-                      style={{
-                        display: "flex",
-                        alignItems: "center",
-                        justifyContent: "space-between",
-                        gap: "var(--space-3, 12px)",
-                      }}
-                    >
-                      <div style={{ minWidth: 0, flex: 1 }}>
-                        <div style={{ fontWeight: 500 }}>{rowTitle}</div>
-                        <div
-                          style={{
-                            fontSize: "0.85em",
-                            color: "var(--text-secondary, inherit)",
-                            marginTop: "2px",
-                          }}
-                        >
-                          {subtitleParts.join(" · ")}
-                        </div>
-                      </div>
-                      <div style={{ display: "flex", gap: "var(--space-2, 8px)", flexShrink: 0 }}>
-                        {openConversation && row.channelId
-                          ? renderActionButton(
-                              "Open",
-                              `Open conversation: ${rowTitle}`,
-                              () => openConversation(row.channelId!, row.root),
-                            )
-                          : null}
-                        {renderActionButton(
-                          "View transcript",
-                          `View transcript: ${rowTitle}`,
-                          () => show(row),
-                        )}
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
-            ) : (
-              <p
-                style={{
-                  margin: 0,
-                  color: "var(--text-secondary, inherit)",
-                }}
-              >
-                {hydratedState.hydrated
-                  ? "No other conversations saved in this app yet."
-                  : "Loading saved conversations…"}
-              </p>
-            )}
-          </div>
+          {renderRecentContent()}
         </section>
 
         {selectedRow ? (
@@ -1677,6 +1815,7 @@ export function createActivityTab(
               reading="Loading Antigravity activity…"
               missing="No Antigravity turns are stored for this conversation on this computer."
               failed="Could not load Antigravity activity"
+              openConversation={openConversation}
             />
           </Subview>
         ) : null}
@@ -1685,7 +1824,7 @@ export function createActivityTab(
   }
 
   function ActivityLegacyTab(props: AgentViewProps<AntigravityConfig>) {
-    const { agent, initialTranscript } = props;
+    const { agent, initialTranscript, openConversation } = props;
     const [, setTick] = React.useState(0);
     const [refreshNonce, setRefreshNonce] = React.useState(0);
 
@@ -1758,6 +1897,7 @@ export function createActivityTab(
         reading="Loading Antigravity activity…"
         missing="No Antigravity activity recorded yet."
         failed="Could not load Antigravity activity."
+        openConversation={openConversation}
       />
     );
   }

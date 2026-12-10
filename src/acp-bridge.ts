@@ -36,14 +36,46 @@ export type AcpConfigOptionValue = Readonly<{
   description?: string;
 }>;
 
+export type AcpConfigOptionEntry =
+  | AcpConfigOptionValue
+  | Readonly<{
+      group?: string;
+      name?: string;
+      options: readonly AcpConfigOptionEntry[];
+    }>;
+
 export type AcpConfigOption = Readonly<{
   id: string;
   name?: string;
   category?: string;
   type?: string;
   currentValue?: string;
-  options?: readonly AcpConfigOptionValue[];
+  options?: readonly AcpConfigOptionEntry[];
 }>;
+
+/** Recursively flattens ACP config option values, unwrapping grouped option entries. */
+export function flattenConfigOptionValues(
+  raw: readonly unknown[] | undefined,
+): AcpConfigOptionValue[] {
+  if (!Array.isArray(raw)) return [];
+  const out: AcpConfigOptionValue[] = [];
+  for (const entry of raw) {
+    if (!isRecord(entry)) continue;
+    if (Array.isArray(entry.options)) {
+      out.push(...flattenConfigOptionValues(entry.options));
+      continue;
+    }
+    if (typeof entry.value !== "string") continue;
+    out.push({
+      value: entry.value,
+      ...(typeof entry.name === "string" ? { name: entry.name } : {}),
+      ...(typeof entry.description === "string"
+        ? { description: entry.description }
+        : {}),
+    });
+  }
+  return out;
+}
 
 export type AcpSessionResult = Readonly<{
   sessionId: string;
@@ -119,6 +151,15 @@ function choosePermissionOption(
   );
 }
 
+export const AUTH_REQUIRED_ERROR_CODE = -32000;
+
+export const AUTH_REQUIRED_GUIDANCE =
+  "Authentication required — sign in with `agy` or `agy acp --login` in your terminal (or set `GEMINI_API_KEY`), then try again.";
+
+export function isAuthRequiredError(error: unknown): boolean {
+  return error instanceof AcpRpcError && error.code === AUTH_REQUIRED_ERROR_CODE;
+}
+
 export function isMethodNotFoundError(error: unknown): boolean {
   return error instanceof AcpRpcError && error.code === -32601;
 }
@@ -168,6 +209,7 @@ export function detectMise(host: Host): Promise<boolean> {
 
 export class AcpClient {
   private readonly proc: HostProcess;
+  private readonly readOnly: boolean;
   private lineBuffer = "";
   private stderrBuffer = "";
   private nextId = 1;
@@ -178,10 +220,12 @@ export class AcpClient {
   private readonly pending = new Map<number, PendingRpc>();
   private readonly sessionListeners = new Map<string, Set<AcpSessionUpdateListener>>();
   private readonly permissionObservers = new Map<string, Set<AcpPermissionObserver>>();
+  private readonly sessionConfigOptions = new Map<string, readonly AcpConfigOption[]>();
   private readonly cancelledSessions = new Set<string>();
 
-  private constructor(proc: HostProcess) {
+  private constructor(proc: HostProcess, readOnly = false) {
     this.proc = proc;
+    this.readOnly = readOnly;
     void proc.exited.then((code) => {
       this.handleExit(code);
     });
@@ -195,6 +239,8 @@ export class AcpClient {
       cwd?: string;
       additionalDirs?: readonly string[];
       useMise?: boolean;
+      readOnly?: boolean;
+      signal?: AbortSignal;
     }>,
   ): Promise<AcpClient> {
     if (typeof host.spawn !== "function") {
@@ -202,6 +248,7 @@ export class AcpClient {
         "Antigravity requires Buzz Desktop with local process spawning support.",
       );
     }
+    options.signal?.throwIfAborted();
 
     let clientRef: AcpClient | undefined;
     const earlyStdout: string[] = [];
@@ -244,18 +291,43 @@ export class AcpClient {
       },
     };
 
-    let proc: HostProcess;
-    if (options.useMise !== false && (await detectMise(host))) {
-      try {
-        proc = await host.spawn("agy-mise", spawnOptions);
-      } catch {
-        proc = await host.spawn("agy", spawnOptions);
+    const spawnProc = async (): Promise<HostProcess> => {
+      if (options.useMise !== false && (await detectMise(host))) {
+        try {
+          return await host.spawn!("agy-mise", spawnOptions);
+        } catch {
+          return await host.spawn!("agy", spawnOptions);
+        }
       }
-    } else {
-      proc = await host.spawn("agy", spawnOptions);
-    }
+      return await host.spawn!("agy", spawnOptions);
+    };
 
-    const client = new AcpClient(proc);
+    const spawning = spawnProc();
+    const signal = options.signal;
+    const proc = signal
+      ? await new Promise<HostProcess>((resolve, reject) => {
+          const onAbort = () => {
+            reject(
+              signal.reason instanceof Error
+                ? signal.reason
+                : new Error("ACP Bridge spawn aborted"),
+            );
+            void spawning
+              .then((lateProc) => lateProc.kill())
+              .catch(() => undefined);
+          };
+          if (signal.aborted) {
+            onAbort();
+            return;
+          }
+          signal.addEventListener("abort", onAbort, { once: true });
+          void spawning
+            .then(resolve, reject)
+            .finally(() => signal.removeEventListener("abort", onAbort));
+        })
+      : await spawning;
+
+    const client = new AcpClient(proc, options.readOnly === true);
     clientRef = client;
     for (const chunk of earlyStderr) client.handleStderr(chunk);
     for (const chunk of earlyStdout) client.handleStdout(chunk);
@@ -280,6 +352,10 @@ export class AcpClient {
 
   canUseSessionLoad(): boolean {
     return this.supportsSessionLoad;
+  }
+
+  getSessionConfigOptions(sessionId: string): readonly AcpConfigOption[] | undefined {
+    return this.sessionConfigOptions.get(sessionId);
   }
 
   subscribeSession(sessionId: string, listener: AcpSessionUpdateListener): () => void {
@@ -316,17 +392,28 @@ export class AcpClient {
     };
   }
 
-  async initialize(): Promise<AcpInitializeResult> {
-    const result = (await this.request(
-      "initialize",
-      {
-        protocolVersion: 1,
-        clientCapabilities: {},
-        clientInfo: { name: "buzz-iloveitaly-antigravity", version: "0.1.0" },
-      },
-      LIFECYCLE_RPC_TIMEOUT_MS,
-      { killOnTimeout: true },
-    )) as AcpInitializeResult;
+  async initialize(signal?: AbortSignal): Promise<AcpInitializeResult> {
+    signal?.throwIfAborted();
+    const onAbort = () => {
+      void this.kill();
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    let result: AcpInitializeResult;
+    try {
+      result = (await this.request(
+        "initialize",
+        {
+          protocolVersion: 1,
+          clientCapabilities: {},
+          clientInfo: { name: "buzz-iloveitaly-antigravity", version: "0.1.0" },
+        },
+        LIFECYCLE_RPC_TIMEOUT_MS,
+        { killOnTimeout: true },
+      )) as AcpInitializeResult;
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+    }
+    signal?.throwIfAborted();
 
     const caps = isRecord(result?.agentCapabilities) ? result.agentCapabilities : {};
     const mcpCaps = isRecord(caps.mcpCapabilities)
@@ -393,7 +480,17 @@ export class AcpClient {
       throw new Error("Antigravity ACP session/new response did not include a valid sessionId.");
     }
     this.cancelledSessions.delete(sessionId);
-    return { ...(isRecord(raw) ? raw : {}), sessionId } as AcpSessionResult;
+    const configOptions = Array.isArray(raw?.configOptions)
+      ? raw.configOptions
+      : this.sessionConfigOptions.get(sessionId);
+    if (configOptions) {
+      this.sessionConfigOptions.set(sessionId, configOptions);
+    }
+    return {
+      ...(isRecord(raw) ? raw : {}),
+      ...(configOptions ? { configOptions } : {}),
+      sessionId,
+    } as AcpSessionResult;
   }
 
   async sessionResume(params: Readonly<{
@@ -415,7 +512,17 @@ export class AcpClient {
     // ACP v1 allows an empty {} result on resume; preserve the requested sessionId.
     const sessionId = nonEmptyString(raw?.sessionId) ?? params.sessionId;
     this.cancelledSessions.delete(sessionId);
-    return { ...(isRecord(raw) ? raw : {}), sessionId } as AcpSessionResult;
+    const configOptions = Array.isArray(raw?.configOptions)
+      ? raw.configOptions
+      : this.sessionConfigOptions.get(sessionId);
+    if (configOptions) {
+      this.sessionConfigOptions.set(sessionId, configOptions);
+    }
+    return {
+      ...(isRecord(raw) ? raw : {}),
+      ...(configOptions ? { configOptions } : {}),
+      sessionId,
+    } as AcpSessionResult;
   }
 
   async sessionLoad(params: Readonly<{
@@ -437,7 +544,17 @@ export class AcpClient {
     // ACP v1 allows an empty {} result on load; preserve the requested sessionId.
     const sessionId = nonEmptyString(raw?.sessionId) ?? params.sessionId;
     this.cancelledSessions.delete(sessionId);
-    return { ...(isRecord(raw) ? raw : {}), sessionId } as AcpSessionResult;
+    const configOptions = Array.isArray(raw?.configOptions)
+      ? raw.configOptions
+      : this.sessionConfigOptions.get(sessionId);
+    if (configOptions) {
+      this.sessionConfigOptions.set(sessionId, configOptions);
+    }
+    return {
+      ...(isRecord(raw) ? raw : {}),
+      ...(configOptions ? { configOptions } : {}),
+      sessionId,
+    } as AcpSessionResult;
   }
 
   async setConfigOption(
@@ -488,6 +605,7 @@ export class AcpClient {
 
   async sessionClose(sessionId: string): Promise<void> {
     this.cancelledSessions.delete(sessionId);
+    this.sessionConfigOptions.delete(sessionId);
     if (!this.alive) return;
     await this.request("session/close", { sessionId }, SESSION_CLOSE_TIMEOUT_MS, {
       killOnTimeout: false,
@@ -499,6 +617,7 @@ export class AcpClient {
     if (!this.alive) return;
     this.alive = false;
     this.cancelledSessions.clear();
+    this.sessionConfigOptions.clear();
     this.rejectAllPending(new Error("ACP Bridge process terminated"));
     try {
       await this.proc.kill();
@@ -624,6 +743,15 @@ export class AcpClient {
           typeof parsed.params.sessionId === "string" ? parsed.params.sessionId : "";
         const update = isRecord(parsed.params.update) ? parsed.params.update : undefined;
         if (sessionId && update) {
+          if (
+            update.sessionUpdate === "config_option_update" &&
+            Array.isArray(update.configOptions)
+          ) {
+            this.sessionConfigOptions.set(
+              sessionId,
+              update.configOptions as readonly AcpConfigOption[],
+            );
+          }
           const listeners = this.sessionListeners.get(sessionId);
           if (listeners) {
             for (const listener of listeners) {
@@ -665,7 +793,8 @@ export class AcpClient {
         }));
 
       const sessionId = typeof params.sessionId === "string" ? params.sessionId : "";
-      const isCancelled = sessionId.length > 0 && this.cancelledSessions.has(sessionId);
+      const isCancelled =
+        this.readOnly || (sessionId.length > 0 && this.cancelledSessions.has(sessionId));
       const chosen = isCancelled ? undefined : choosePermissionOption(options);
       const outcome = chosen
         ? { outcome: "selected" as const, optionId: chosen.optionId }
@@ -1072,7 +1201,8 @@ function hasConfigOptionValue(
 ): AcpConfigOption | undefined {
   const opt = options?.find((o) => o.id === configId || o.category === configId);
   if (!opt) return undefined;
-  if (!opt.options || opt.options.some((v) => v.value === value)) {
+  const values = flattenConfigOptionValues(opt.options);
+  if (!opt.options || values.some((v) => v.value === value)) {
     return opt;
   }
   return undefined;
@@ -1084,7 +1214,8 @@ export async function applySessionConfigOptions(
   session: AcpSessionResult,
   desired: Readonly<{ model: string; effort: string }>,
 ): Promise<void> {
-  let currentOptions = session.configOptions;
+  let currentOptions =
+    session.configOptions ?? client.getSessionConfigOptions(sessionId);
 
   // Set ACP mode to "auto" when offered so tool calls auto-execute
   const modeOption = hasConfigOptionValue(currentOptions, "mode", "auto");

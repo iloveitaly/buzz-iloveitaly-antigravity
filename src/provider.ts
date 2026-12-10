@@ -11,6 +11,7 @@ import {
   AcpClient,
   AcpRpcError,
   detectMise,
+  flattenConfigOptionValues,
   type AcpConfigOption,
   type AcpSessionResult,
 } from "./acp-bridge.ts";
@@ -259,7 +260,7 @@ function parseSessionModels(session: AcpSessionResult): DiscoveredModelCatalog {
   const effortOrderOverrides = new Map<string, number>();
   const knownEffortIds = new Set<string>(EFFORT_ORDER);
 
-  const thoughtValues = thoughtOption?.options ?? [];
+  const thoughtValues = flattenConfigOptionValues(thoughtOption?.options);
   for (let i = 0; i < thoughtValues.length; i++) {
     const opt = thoughtValues[i];
     const lower = opt.value.toLowerCase();
@@ -273,15 +274,16 @@ function parseSessionModels(session: AcpSessionResult): DiscoveredModelCatalog {
   const currentModelId = modelOption?.currentValue?.trim() ?? "";
   const currentEffortId = thoughtOption?.currentValue?.trim() ?? "";
   const availableModels = session.models?.availableModels ?? [];
+  const modelValues = flattenConfigOptionValues(modelOption?.options);
 
-  if (modelOption?.options && modelOption.options.length > 0) {
-    const baseModelIds = new Set(modelOption.options.map((o) => o.value));
+  if (modelValues.length > 0) {
+    const baseModelIds = new Set(modelValues.map((o) => o.value));
     const currentThoughtEfforts: Effort[] = thoughtValues.map((opt) => ({
       id: opt.value,
       label: opt.name?.trim() || formatEffortLabel(opt.value, effortLabelOverrides),
     }));
 
-    const models: Model[] = modelOption.options.map((opt) => {
+    const models: Model[] = modelValues.map((opt) => {
       const id = opt.value;
       const label = opt.name?.trim() || id;
 
@@ -500,6 +502,7 @@ export function createAntigravityProvider(ctx: Context): AntigravityProviderRunt
       includeDefaultCustomizations: true,
       cwd,
       useMise: useMiseFallback,
+      readOnly: true,
     });
     if (disposed) {
       await client.kill();
