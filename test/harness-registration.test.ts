@@ -338,4 +338,169 @@ describe("Antigravity Harness registration via apply(ctx)", () => {
       await assert.doesNotReject(() => harness.dispose());
     }
   });
+
+  it("exposes readModelSettings, settingsProposal, and registerDetailsPolicy for Antigravity replies", async () => {
+    const plugin = await loadPlugin();
+    const antigravityAgent = createFakeAgent(
+      {
+        model: "",
+        effort: "",
+        instructions: "",
+        workspace: "~/.buzz",
+        scope: "thread",
+        sandbox: false,
+        minimalPrompt: false,
+        includeDefaultCustomizations: true,
+      },
+      {
+        key: "agent-ag",
+        pubkey: "1".repeat(64),
+        type: "com.iloveitaly.antigravity/antigravity",
+      },
+    );
+    const otherAgent = createFakeAgent(
+      {},
+      {
+        key: "agent-other",
+        pubkey: "2".repeat(64),
+        type: "buzz.claude-code/claude-code",
+      },
+    );
+
+    const harness = createFakeBuzzContext({
+      agents: [antigravityAgent, otherAgent],
+      initialStorage: {
+        "com.iloveitaly.antigravity.provider-defaults.v1": JSON.stringify({
+          model: "gemini-4-neon",
+          effort: "high",
+        }),
+      },
+    });
+
+    try {
+      await plugin.apply(harness.ctx);
+      const agentType = harness.getRegisteredType<AntigravityConfig>("antigravity");
+
+      assert.ok(agentType.settingsProposal, "settingsProposal must be declared");
+      assert.equal(typeof agentType.readModelSettings, "function");
+
+      // Default config inherits device provider defaults
+      assert.deepEqual(
+        agentType.readModelSettings!(agentType.defaults().config, { execution: "local" }),
+        {
+          model: {
+            source: "default",
+            resolved: { value: "gemini-4-neon", source: "device" },
+          },
+          effort: {
+            source: "default",
+            resolved: { value: "high", source: "device" },
+          },
+        },
+      );
+
+      // Explicit model & effort override device defaults
+      assert.deepEqual(
+        agentType.readModelSettings!(
+          { ...agentType.defaults().config, model: "gemini-3.8-flash", effort: "low" },
+          { execution: "local" },
+        ),
+        {
+          model: {
+            source: "configured",
+            value: "gemini-3.8-flash",
+            resolved: { value: "gemini-3.8-flash", source: "configured" },
+          },
+          effort: {
+            source: "configured",
+            value: "low",
+            resolved: { value: "low", source: "configured" },
+          },
+        },
+      );
+
+      // Route model suppresses thinking effort
+      assert.deepEqual(
+        agentType.readModelSettings!(
+          { ...agentType.defaults().config, model: "route:balanced", effort: "high" },
+          { execution: "local" },
+        ),
+        {
+          model: {
+            source: "configured",
+            value: "route:balanced",
+            resolved: { value: "route:balanced", source: "configured" },
+          },
+          effort: {
+            source: "default",
+            resolved: { unavailable: "unknown" },
+          },
+        },
+      );
+
+      // Remote & unavailable execution contexts report unavailable resolutions
+      assert.deepEqual(
+        agentType.readModelSettings!(agentType.defaults().config, { execution: "remote" }),
+        {
+          model: { source: "default", resolved: { unavailable: "remote" } },
+          effort: { source: "default", resolved: { unavailable: "remote" } },
+        },
+      );
+      assert.deepEqual(
+        agentType.readModelSettings!(agentType.defaults().config, { execution: "unavailable" }),
+        {
+          model: { source: "default", resolved: { unavailable: "execution-unavailable" } },
+          effort: { source: "default", resolved: { unavailable: "execution-unavailable" } },
+        },
+      );
+
+      // DetailsPolicy auto-opens details messages from Antigravity agents only
+      assert.equal(harness.registeredDetailsPolicies.length, 1);
+      const policy = harness.registeredDetailsPolicies[0];
+      assert.equal(policy.id, "antigravity-details");
+      assert.equal(
+        policy.opensByDefault(
+          {
+            id: "m1",
+            channelId: "chan-1",
+            authorId: antigravityAgent.pubkey,
+            createdAt: 1,
+            content: "Long report",
+            audience: "details",
+          },
+          { conversationKind: "channel", isLatest: true },
+        ),
+        true,
+      );
+      assert.equal(
+        policy.opensByDefault(
+          {
+            id: "m2",
+            channelId: "chan-1",
+            authorId: antigravityAgent.pubkey,
+            createdAt: 2,
+            content: "Normal reply",
+          },
+          { conversationKind: "channel", isLatest: true },
+        ),
+        undefined,
+      );
+      assert.equal(
+        policy.opensByDefault(
+          {
+            id: "m3",
+            channelId: "chan-1",
+            authorId: otherAgent.pubkey,
+            createdAt: 3,
+            content: "Other agent details",
+            audience: "details",
+          },
+          { conversationKind: "solo", isLatest: true },
+        ),
+        undefined,
+      );
+    } finally {
+      await harness.dispose();
+    }
+  });
 });

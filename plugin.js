@@ -852,6 +852,49 @@ var SYNCED_SETTINGS_SCHEMA = {
 	effort: "string",
 	scope: ["thread", "channel"]
 };
+var SETTINGS_PROPOSAL_SUPPORT = Object.freeze({});
+function readAntigravityModelSettings(rawConfig, providerDefaults, context) {
+	const saved = normalizeConfig(rawConfig);
+	const execution = context?.execution ?? "local";
+	const unavailable = execution === "unavailable" ? "execution-unavailable" : execution === "remote" ? "remote" : void 0;
+	const configuredModel = saved.model.trim();
+	const routeSelected = isRouteModel(configuredModel);
+	const configuredEffort = routeSelected ? "" : saved.effort.trim();
+	const deviceModel = launchModelForConfig(providerDefaults?.model ?? "");
+	const deviceEffort = !routeSelected && (!configuredModel || configuredModel === deviceModel) ? providerDefaults?.effort.trim() ?? "" : "";
+	const resolvedModel = unavailable ? { unavailable } : configuredModel ? {
+		value: configuredModel,
+		source: "configured"
+	} : deviceModel ? {
+		value: deviceModel,
+		source: "device"
+	} : { unavailable: "unknown" };
+	const resolvedEffort = unavailable ? { unavailable } : configuredEffort ? {
+		value: configuredEffort,
+		source: "configured"
+	} : deviceEffort ? {
+		value: deviceEffort,
+		source: "device"
+	} : { unavailable: "unknown" };
+	return {
+		model: configuredModel ? {
+			source: "configured",
+			value: configuredModel,
+			resolved: resolvedModel
+		} : {
+			source: "default",
+			resolved: resolvedModel
+		},
+		effort: configuredEffort ? {
+			source: "configured",
+			value: configuredEffort,
+			resolved: resolvedEffort
+		} : {
+			source: "default",
+			resolved: resolvedEffort
+		}
+	};
+}
 function routeOfModel(model) {
 	const value = model?.trim();
 	return value?.startsWith("route:") ? value.slice(6) || void 0 : void 0;
@@ -1656,7 +1699,7 @@ function createTurnActivityTracker(callbacks) {
 }
 // src/bindings.ts
 var SESSIONS_STORAGE_PREFIX = "com.iloveitaly.antigravity.sessions.v1:";
-function storageKeyFor(agentKey) {
+function storageKeyFor$1(agentKey) {
 	return `${SESSIONS_STORAGE_PREFIX}${agentKey}`;
 }
 function parseConversationKey(conversationKey) {
@@ -1729,12 +1772,12 @@ function createConversationBindingStore(storage) {
 	function readSyncMap(agentKey) {
 		const cached = cache.get(agentKey);
 		if (cached) return cached;
-		return parseBindingsJson(storage.get(storageKeyFor(agentKey)));
+		return parseBindingsJson(storage.get(storageKeyFor$1(agentKey)));
 	}
 	async function ensureMap(agentKey) {
 		const cached = cache.get(agentKey);
 		if (cached) return cached;
-		const key = storageKeyFor(agentKey);
+		const key = storageKeyFor$1(agentKey);
 		const raw = storage.get(key) ?? await storage.read(key);
 		const rechecked = cache.get(agentKey);
 		if (rechecked) return rechecked;
@@ -1743,7 +1786,7 @@ function createConversationBindingStore(storage) {
 		return loaded;
 	}
 	function enqueueWrite(agentKey, value) {
-		const key = storageKeyFor(agentKey);
+		const key = storageKeyFor$1(agentKey);
 		const next = (writeChains.get(agentKey) ?? Promise.resolve()).catch(() => {}).then(() => storage.set(key, value));
 		writeChains.set(agentKey, next);
 		const cleanup = () => {
@@ -2392,6 +2435,293 @@ function createSessionControls(deps) {
 		dispose
 	};
 }
+// src/usage.ts
+var USAGE_STORAGE_PREFIX = "com.iloveitaly.antigravity.usage.v1:";
+function storageKeyFor(agentKey) {
+	return `${USAGE_STORAGE_PREFIX}${agentKey}`;
+}
+function nonNegativeNumber(value) {
+	return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : void 0;
+}
+function pickCount(obj, keys) {
+	for (const key of keys) {
+		const val = nonNegativeNumber(obj[key]);
+		if (val !== void 0) return val;
+	}
+}
+/**
+* Extracts normalized Buzz `TokenCounts` (and optional cost) from an ACP
+* `session/prompt` result `usage` object or a token-bearing `usage_update`.
+* Returns `undefined` when no token breakdown fields are present (e.g. a
+* bare context-window `{ used, size }` notification).
+*/
+function extractTokenUsage(raw) {
+	if (!isRecord(raw)) return void 0;
+	const nested = isRecord(raw.usage) ? raw.usage : raw;
+	const input = pickCount(nested, [
+		"inputTokens",
+		"input_tokens",
+		"promptTokens",
+		"prompt_tokens",
+		"input"
+	]);
+	const output = pickCount(nested, [
+		"outputTokens",
+		"output_tokens",
+		"completionTokens",
+		"completion_tokens",
+		"output"
+	]);
+	const cacheRead = pickCount(nested, [
+		"cachedReadTokens",
+		"cacheReadTokens",
+		"cache_read_tokens",
+		"cache_read_input_tokens",
+		"cacheRead"
+	]);
+	const cacheWrite = pickCount(nested, [
+		"cachedWriteTokens",
+		"cacheWriteTokens",
+		"cache_write_tokens",
+		"cache_creation_input_tokens",
+		"cacheWrite"
+	]);
+	const cacheWrite1h = pickCount(nested, [
+		"cacheWrite1h",
+		"cache_write_1h_tokens",
+		"cacheWrite1hTokens"
+	]);
+	if (input === void 0 && output === void 0 && cacheRead === void 0 && cacheWrite === void 0 && cacheWrite1h === void 0) return;
+	const tokens = Object.freeze({
+		...input !== void 0 ? { input } : {},
+		...output !== void 0 ? { output } : {},
+		...cacheRead !== void 0 ? { cacheRead } : {},
+		...cacheWrite !== void 0 ? { cacheWrite } : {},
+		...cacheWrite1h !== void 0 ? { cacheWrite1h } : {}
+	});
+	let cost;
+	const rawCost = isRecord(nested.cost) ? nested.cost : isRecord(raw.cost) ? raw.cost : void 0;
+	if (rawCost) {
+		const usd = pickCount(rawCost, [
+			"usd",
+			"amount",
+			"totalUsd",
+			"total_usd"
+		]);
+		if (usd !== void 0) {
+			const source = typeof rawCost.source === "string" && rawCost.source.trim().length > 0 ? rawCost.source.trim() : "antigravity";
+			cost = Object.freeze({
+				usd,
+				source
+			});
+		}
+	} else {
+		const directUsd = pickCount(nested, [
+			"costUsd",
+			"cost_usd",
+			"totalCostUsd",
+			"total_cost_usd"
+		]);
+		if (directUsd !== void 0) cost = Object.freeze({
+			usd: directUsd,
+			source: "antigravity"
+		});
+	}
+	return Object.freeze({
+		tokens,
+		...cost ? { cost } : {}
+	});
+}
+function parseObservation(value) {
+	if (!isRecord(value)) return void 0;
+	const at = nonNegativeNumber(value.at);
+	const model = typeof value.model === "string" && value.model.trim() ? value.model.trim() : "";
+	if (at === void 0 || !model || !isRecord(value.tokens)) return void 0;
+	const input = nonNegativeNumber(value.tokens.input);
+	const output = nonNegativeNumber(value.tokens.output);
+	const cacheRead = nonNegativeNumber(value.tokens.cacheRead);
+	const cacheWrite = nonNegativeNumber(value.tokens.cacheWrite);
+	const cacheWrite1h = nonNegativeNumber(value.tokens.cacheWrite1h);
+	if (input === void 0 && output === void 0 && cacheRead === void 0 && cacheWrite === void 0 && cacheWrite1h === void 0) return;
+	const tokens = Object.freeze({
+		...input !== void 0 ? { input } : {},
+		...output !== void 0 ? { output } : {},
+		...cacheRead !== void 0 ? { cacheRead } : {},
+		...cacheWrite !== void 0 ? { cacheWrite } : {},
+		...cacheWrite1h !== void 0 ? { cacheWrite1h } : {}
+	});
+	let cost;
+	if (isRecord(value.cost)) {
+		const usd = nonNegativeNumber(value.cost.usd);
+		const source = typeof value.cost.source === "string" && value.cost.source.trim() ? value.cost.source.trim() : void 0;
+		if (usd !== void 0 && source) cost = Object.freeze({
+			usd,
+			source
+		});
+	}
+	const requestId = typeof value.requestId === "string" && value.requestId.trim() ? value.requestId.trim() : void 0;
+	return Object.freeze({
+		...requestId ? { requestId } : {},
+		at,
+		model,
+		tokens,
+		...cost ? { cost } : {}
+	});
+}
+function parseUsageMap(raw) {
+	const map = /* @__PURE__ */ new Map();
+	if (!raw) return map;
+	let parsed;
+	try {
+		parsed = JSON.parse(raw);
+	} catch {
+		return map;
+	}
+	if (!isRecord(parsed)) return map;
+	const entries = [];
+	for (const [id, value] of Object.entries(parsed)) {
+		if (!id || !isRecord(value) || !Array.isArray(value.observations)) continue;
+		const observations = [];
+		for (const rawObs of value.observations) {
+			const obs = parseObservation(rawObs);
+			if (obs) observations.push(obs);
+		}
+		if (observations.length === 0) continue;
+		const startedAt = nonNegativeNumber(value.startedAt) ?? observations[0].at;
+		const lastAt = nonNegativeNumber(value.lastAt) ?? observations[observations.length - 1].at;
+		const revisionSeq = typeof value.revisionSeq === "number" && Number.isInteger(value.revisionSeq) && value.revisionSeq >= 1 ? value.revisionSeq : observations.length;
+		entries.push({
+			id,
+			revisionSeq,
+			...typeof value.channelId === "string" && value.channelId ? { channelId: value.channelId } : {},
+			...typeof value.root === "string" && value.root ? { root: value.root } : {},
+			...typeof value.title === "string" && value.title.trim() ? { title: value.title.trim() } : {},
+			...typeof value.wake === "string" && value.wake.trim() ? { wake: value.wake.trim() } : {},
+			startedAt,
+			lastAt,
+			observations: observations.slice(-200)
+		});
+	}
+	entries.sort((a, b) => a.lastAt - b.lastAt);
+	const start = Math.max(0, entries.length - 200);
+	for (let i = start; i < entries.length; i++) map.set(entries[i].id, entries[i]);
+	return map;
+}
+function serializeUsageMap(map) {
+	const out = {};
+	for (const [id, session] of map.entries()) out[id] = session;
+	return JSON.stringify(out);
+}
+function toSessionUsage(session) {
+	return Object.freeze({
+		id: session.id,
+		revision: `v1:${session.revisionSeq}:${session.lastAt}`,
+		gaps: Object.freeze([]),
+		...session.channelId ? { channelId: session.channelId } : {},
+		...session.root ? { root: session.root } : {},
+		...session.title ? { title: session.title } : {},
+		...session.wake ? { wake: session.wake } : {},
+		startedAt: session.startedAt,
+		lastAt: session.lastAt,
+		observations: Object.freeze(session.observations.slice())
+	});
+}
+function createUsageStore(storage) {
+	const cache = /* @__PURE__ */ new Map();
+	const writeChains = /* @__PURE__ */ new Map();
+	async function ensureMap(agentKey) {
+		const cached = cache.get(agentKey);
+		if (cached) return cached;
+		const key = storageKeyFor(agentKey);
+		const raw = storage.get(key) ?? await storage.read(key);
+		const rechecked = cache.get(agentKey);
+		if (rechecked) return rechecked;
+		const loaded = parseUsageMap(raw);
+		cache.set(agentKey, loaded);
+		return loaded;
+	}
+	function enqueueWrite(agentKey, value) {
+		const key = storageKeyFor(agentKey);
+		const next = (writeChains.get(agentKey) ?? Promise.resolve()).catch(() => {}).then(() => storage.set(key, value));
+		writeChains.set(agentKey, next);
+		const cleanup = () => {
+			if (writeChains.get(agentKey) === next) writeChains.delete(agentKey);
+		};
+		next.then(cleanup, cleanup);
+		return next;
+	}
+	async function record(input) {
+		const sessionId = input.sessionId.trim();
+		if (!sessionId) return;
+		const model = input.model.trim() || "antigravity";
+		const at = input.at ?? Date.now();
+		const observation = Object.freeze({
+			...input.requestId ? { requestId: input.requestId } : {},
+			at,
+			model,
+			tokens: input.usage.tokens,
+			...input.usage.cost ? { cost: input.usage.cost } : {}
+		});
+		const map = await ensureMap(input.agentKey);
+		const existing = map.get(sessionId);
+		let updated;
+		if (existing) {
+			map.delete(sessionId);
+			const nextObs = [...existing.observations, observation].slice(-200);
+			updated = {
+				...existing,
+				revisionSeq: existing.revisionSeq + 1,
+				...input.channelId && !existing.channelId ? { channelId: input.channelId } : {},
+				...input.root && !existing.root ? { root: input.root } : {},
+				...input.title && !existing.title ? { title: input.title } : {},
+				...input.wake && !existing.wake ? { wake: input.wake } : {},
+				startedAt: Math.min(existing.startedAt, at),
+				lastAt: Math.max(existing.lastAt, at),
+				observations: nextObs
+			};
+		} else updated = {
+			id: sessionId,
+			revisionSeq: 1,
+			...input.channelId ? { channelId: input.channelId } : {},
+			...input.root ? { root: input.root } : {},
+			...input.title ? { title: input.title } : {},
+			...input.wake ? { wake: input.wake } : {},
+			startedAt: at,
+			lastAt: at,
+			observations: [observation]
+		};
+		map.set(sessionId, updated);
+		while (map.size > 200) {
+			const oldest = map.keys().next().value;
+			if (oldest === void 0) break;
+			map.delete(oldest);
+		}
+		const serialized = serializeUsageMap(map);
+		try {
+			await enqueueWrite(input.agentKey, serialized);
+		} catch {}
+	}
+	async function readUsage(agentKey, since, signal) {
+		signal.throwIfAborted();
+		const map = await ensureMap(agentKey);
+		signal.throwIfAborted();
+		const threshold = typeof since === "number" && Number.isFinite(since) ? since : 0;
+		const snapshots = [];
+		for (const session of map.values()) if (session.lastAt >= threshold) snapshots.push(toSessionUsage(session));
+		return Object.freeze(snapshots);
+	}
+	async function clearAgent(agentKey) {
+		const empty = /* @__PURE__ */ new Map();
+		cache.set(agentKey, empty);
+		await enqueueWrite(agentKey, null);
+		if (cache.get(agentKey) === empty && empty.size === 0) cache.delete(agentKey);
+	}
+	return {
+		record,
+		readUsage,
+		clearAgent
+	};
+}
 // src/standalone.ts
 function formatStandaloneConfigSummary(config, model, effort) {
 	const summary = [];
@@ -2404,7 +2734,7 @@ function formatStandaloneConfigSummary(config, model, effort) {
 	return summary;
 }
 async function executeStandaloneTurn(deps, turn) {
-	const { ctx, bridgePool, transcriptStore } = deps;
+	const { ctx, bridgePool, transcriptStore, usageStore } = deps;
 	const delivery = turn.delivery;
 	if (delivery.agent.protection) return {
 		ok: false,
@@ -2469,6 +2799,7 @@ async function executeStandaloneTurn(deps, turn) {
 	let detachAborts;
 	let turnTranscript;
 	let latestContextTokens;
+	let latestUpdateUsage;
 	let cancelRequested = false;
 	let activeCancel;
 	let cancelGraceTimer;
@@ -2566,7 +2897,11 @@ async function executeStandaloneTurn(deps, turn) {
 		}
 		const reportedActionIds = /* @__PURE__ */ new Set();
 		unsubscribeUpdates = client.subscribeSession(currentSessionId, (update) => {
-			if (update.sessionUpdate === "usage_update" && typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0) latestContextTokens = update.used;
+			if (update.sessionUpdate === "usage_update") {
+				if (typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0) latestContextTokens = update.used;
+				const extracted = extractTokenUsage(update);
+				if (extracted) latestUpdateUsage = extracted;
+			}
 			if (update.sessionUpdate === "tool_call") {
 				const callId = typeof update.toolCallId === "string" ? update.toolCallId.trim() : "";
 				if (callId && !reportedActionIds.has(callId)) {
@@ -2594,7 +2929,21 @@ async function executeStandaloneTurn(deps, turn) {
 			if (delivery.signal !== turn.signal) delivery.signal.removeEventListener("abort", onDeliveryAbort);
 		};
 		const effectivePromptText = !systemPromptAppliedViaMeta && systemPrompt ? `<system>\n${systemPrompt}\n</system>\n\n${standaloneText}` : standaloneText;
-		stopReason = (await client.sessionPrompt(currentSessionId, effectivePromptText))?.stopReason;
+		const result = await client.sessionPrompt(currentSessionId, effectivePromptText);
+		stopReason = result?.stopReason;
+		const observedUsage = extractTokenUsage(result?.usage) ?? latestUpdateUsage;
+		if (observedUsage && usageStore) {
+			const title = activity.getTitle();
+			await usageStore.record({
+				agentKey: delivery.agent.key,
+				sessionId: currentSessionId,
+				model: desiredModel || sessionResult.models?.currentModelId || "antigravity",
+				usage: observedUsage,
+				...delivery.channelId ? { channelId: delivery.channelId } : {},
+				...title ? { title } : {},
+				wake: turn.key
+			});
+		}
 		if (cancelRequested || isAborted() || stopReason === "cancelled") {
 			outcome = "stopped";
 			return { ok: true };
@@ -2672,7 +3021,7 @@ function formatTurnConfigSummary(config, model, effort) {
 	if (!config.includeDefaultCustomizations) summary.push("customizations: workspace-only");
 	return summary;
 }
-function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), transcriptStore, bindings = createConversationBindingStore(ctx.agents.storage), getProviderDefaults) {
+function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), transcriptStore, bindings = createConversationBindingStore(ctx.agents.storage), getProviderDefaults, usageStore) {
 	const kit = ctx.agents.harness;
 	const activeTurns = /* @__PURE__ */ new Set();
 	const slots = /* @__PURE__ */ new Map();
@@ -3095,13 +3444,18 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 			const currentSessionId = sessionId;
 			let actionCorrelated = true;
 			const reportedActionIds = /* @__PURE__ */ new Set();
+			let latestUpdateUsage;
 			unsubscribeUpdates = client.subscribeSession(sessionId, (update) => {
 				if (pendingFinalToolCallId && !stopped && !cancelRequested && update.sessionUpdate === "tool_call_update" && update.toolCallId === pendingFinalToolCallId && (update.status === "completed" || update.status === "failed")) {
 					pendingFinalToolCallId = void 0;
 					endedByFinalSend = true;
 					client.sessionCancel(currentSessionId).catch(() => {});
 				}
-				if (update.sessionUpdate === "usage_update" && typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0) latestContextTokens = update.used;
+				if (update.sessionUpdate === "usage_update") {
+					if (typeof update.used === "number" && Number.isFinite(update.used) && update.used >= 0) latestContextTokens = update.used;
+					const extracted = extractTokenUsage(update);
+					if (extracted) latestUpdateUsage = extracted;
+				}
 				if (actionCorrelated && update.sessionUpdate === "tool_call") {
 					const callId = typeof update.toolCallId === "string" ? update.toolCallId.trim() : "";
 					if (callId && !reportedActionIds.has(callId)) {
@@ -3174,6 +3528,20 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 					if (seq === latestPromptSeq) {
 						latestPromptCancelled = result?.stopReason === "cancelled";
 						promptError = void 0;
+					}
+					const observedUsage = extractTokenUsage(result?.usage) ?? latestUpdateUsage;
+					latestUpdateUsage = void 0;
+					if (observedUsage && usageStore && currentAgentRetireGeneration(delivery.agent.key) === turnAgentRetireGeneration) {
+						const title = activity.getTitle();
+						return usageStore.record({
+							agentKey: delivery.agent.key,
+							sessionId: currentSessionId,
+							model: activeTurn.model || sessionResult.models?.currentModelId || "antigravity",
+							usage: observedUsage,
+							channelId: currentConversation.channel,
+							...currentConversation.root ? { root: currentConversation.root } : {},
+							...title ? { title } : {}
+						});
 					}
 				}, (err) => {
 					if (seq === latestPromptSeq) promptError = err;
@@ -3514,6 +3882,7 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 		if (activeFinished.length > 0) await Promise.allSettled(activeFinished);
 		await bindings.clearAgent(agentKey);
 		await transcriptStore?.retire(agentKey);
+		await usageStore?.clearAgent(agentKey);
 		sessionControlsRuntime.notify();
 	}
 	async function dispose() {
@@ -3545,6 +3914,7 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 			ctx,
 			bridgePool,
 			transcriptStore,
+			usageStore,
 			getProviderDefaults,
 			isDisposed: () => disposed,
 			registerActiveTurn: (entry) => {
@@ -5391,19 +5761,7 @@ function createAntigravityUi(deps) {
 		else if (status?.status === "directory-missing") message = "Directory does not exist yet (will be created on first turn, or create it with an AGENTS.md first).";
 		else if (checking) message = "Checking workspace for AGENTS.md…";
 		if (!message) return null;
-		return /* @__PURE__ */ React.createElement("div", {
-			role: "status",
-			style: {
-				display: "flex",
-				flexDirection: "column",
-				gap: "4px",
-				fontSize: "12px",
-				color: "var(--text-subtle, inherit)"
-			}
-		}, /* @__PURE__ */ React.createElement("span", null, message), showPreview && status?.status === "found" && status.preview ? /* @__PURE__ */ React.createElement("details", null, /* @__PURE__ */ React.createElement("summary", { style: {
-			cursor: "pointer",
-			userSelect: "none"
-		} }, "Preview AGENTS.md"), /* @__PURE__ */ React.createElement("pre", { style: {
+		const previewBlock = showPreview && status?.status === "found" && status.preview ? /* @__PURE__ */ React.createElement("pre", { style: {
 			margin: "6px 0 0",
 			padding: "8px 10px",
 			borderRadius: "var(--radius-control, 8px)",
@@ -5415,7 +5773,29 @@ function createAntigravityUi(deps) {
 			wordBreak: "break-word",
 			maxHeight: "180px",
 			overflowY: "auto"
-		} }, status.preview)) : null);
+		} }, status.preview) : null;
+		return /* @__PURE__ */ React.createElement("div", {
+			role: "status",
+			style: {
+				display: "flex",
+				flexDirection: "column",
+				gap: "4px",
+				fontSize: "12px",
+				color: "var(--text-subtle, inherit)"
+			}
+		}, /* @__PURE__ */ React.createElement("div", { style: {
+			display: "flex",
+			alignItems: "center",
+			gap: "6px",
+			flexWrap: "wrap"
+		} }, status?.status === "found" ? /* @__PURE__ */ React.createElement(UiBadge, { tone: "success" }, "AGENTS.md") : null, /* @__PURE__ */ React.createElement("span", null, message)), previewBlock ? /* @__PURE__ */ React.createElement(UiAccordion, {
+			variant: "form",
+			items: [{
+				value: "agents-md-preview",
+				title: "Preview AGENTS.md",
+				content: previewBlock
+			}]
+		}) : null);
 	}
 	function CaretDownIcon({ size = 14 }) {
 		return /* @__PURE__ */ React.createElement("svg", {
@@ -5567,6 +5947,48 @@ function createAntigravityUi(deps) {
 			className: "buzz-settings-group",
 			"data-layout": layout
 		}, children);
+	}
+	function UiBadge(props) {
+		const ui = readPluginUi(ctx);
+		if (typeof ui?.Badge === "function") return /* @__PURE__ */ React.createElement(ui.Badge, props);
+		return /* @__PURE__ */ React.createElement("span", {
+			className: "buzz-badge",
+			"data-tone": props.tone ?? "neutral",
+			style: {
+				display: "inline-flex",
+				alignItems: "center",
+				padding: "1px 6px",
+				borderRadius: "var(--radius-capsule, 999px)",
+				fontSize: "11px",
+				fontWeight: 500,
+				background: "var(--affordance-subtle, rgba(255, 255, 255, 0.08))",
+				color: "var(--text-standard, inherit)"
+			}
+		}, props.children);
+	}
+	function UiAccordion({ items, variant = "form" }) {
+		const ui = readPluginUi(ctx);
+		if (typeof ui?.Accordion === "function") return /* @__PURE__ */ React.createElement(ui.Accordion, {
+			items,
+			variant
+		});
+		return /* @__PURE__ */ React.createElement(React.Fragment, null, items.map((item) => /* @__PURE__ */ React.createElement("details", { key: item.value }, /* @__PURE__ */ React.createElement("summary", { style: {
+			cursor: "pointer",
+			userSelect: "none"
+		} }, item.title), item.content)));
+	}
+	function UiPreferenceRow(props) {
+		const ui = readPluginUi(ctx);
+		if (typeof ui?.PreferenceRow === "function") return /* @__PURE__ */ React.createElement(ui.PreferenceRow, props);
+		return /* @__PURE__ */ React.createElement("div", {
+			className: "buzz-preference-row",
+			style: {
+				display: "flex",
+				alignItems: "center",
+				justifyContent: "space-between",
+				gap: "var(--space-3, 12px)"
+			}
+		}, /* @__PURE__ */ React.createElement("div", { className: "buzz-preference-row-content" }, /* @__PURE__ */ React.createElement("span", { className: "buzz-preference-row-label" }, props.title), props.subtitle ? /* @__PURE__ */ React.createElement("span", { className: "buzz-preference-row-description" }, props.subtitle) : null), props.trailing ? /* @__PURE__ */ React.createElement("div", { className: "buzz-preference-row-trailing" }, props.trailing) : null);
 	}
 	function UiSwitchPreferenceRow(props) {
 		const ui = readPluginUi(ctx);
@@ -5842,6 +6264,33 @@ function createAntigravityUi(deps) {
 				});
 			}
 		}));
+	}
+	function CreateConfiguration({ harnessControl, rowsOnly, onReadyChange, agent, ...rest }) {
+		const config = readEditableConfig(rest.config);
+		const snap = useProviderSnapshot();
+		const { catalog } = useModelsCatalog(agent, config, snap.readiness);
+		const ready = snap.readiness === "ready" || snap.readiness !== "attention" && catalog.models.length > 0;
+		React.useEffect(() => {
+			onReadyChange?.(ready);
+		}, [ready]);
+		const rows = /* @__PURE__ */ React.createElement(React.Fragment, null, harnessControl, /* @__PURE__ */ React.createElement(UiPreferenceRow, {
+			title: "Model",
+			trailing: /* @__PURE__ */ React.createElement(CreateModel, {
+				...rest,
+				...agent ? { agent } : {},
+				showEffort: false,
+				onReadyChange: void 0
+			})
+		}), /* @__PURE__ */ React.createElement(UiPreferenceRow, {
+			title: "Thinking",
+			trailing: /* @__PURE__ */ React.createElement(CreateThinking, {
+				...rest,
+				...agent ? { agent } : {},
+				onReadyChange: void 0
+			})
+		}));
+		if (rowsOnly) return rows;
+		return /* @__PURE__ */ React.createElement(UiSettingsGroup, { layout: "rows" }, rows);
 	}
 	function Create(props) {
 		const config = readEditableConfig(props.config);
@@ -6720,14 +7169,17 @@ function createAntigravityUi(deps) {
 					effort: nextEffortId
 				});
 			}
-		}), /* @__PURE__ */ React.createElement("p", {
+		}), /* @__PURE__ */ React.createElement("div", {
 			role: "status",
 			style: {
-				margin: 0,
+				display: "flex",
+				alignItems: "center",
+				gap: "var(--space-2, 8px)",
+				flexWrap: "wrap",
 				fontSize: "13px",
 				color: "var(--text-subtle, inherit)"
 			}
-		}, `Antigravity CLI${version ? ` ${version}` : ""} · Ready. Reuses your local agy sign-in (never stores API keys).`), saveError ? /* @__PURE__ */ React.createElement("p", {
+		}, /* @__PURE__ */ React.createElement(UiBadge, { tone: "success" }, "Ready"), /* @__PURE__ */ React.createElement("span", null, `Antigravity CLI${version ? ` ${version}` : ""} · Ready. Reuses your local agy sign-in (never stores API keys).`)), saveError ? /* @__PURE__ */ React.createElement("p", {
 			role: "alert",
 			className: "buzz-field-error",
 			style: { margin: 0 }
@@ -6780,6 +7232,7 @@ function createAntigravityUi(deps) {
 	}
 	return {
 		Create,
+		CreateConfiguration,
 		CreateModel,
 		CreateThinking,
 		SettingsTab,
@@ -6804,8 +7257,9 @@ function apply(ctx) {
 	const React = ctx.react;
 	const bridgePool = new AcpBridgePool(ctx.host);
 	const transcriptStore = createTranscriptStore(ctx.agents.storage);
+	const usageStore = createUsageStore(ctx.agents.storage);
 	const providerRuntime = createAntigravityProvider(ctx);
-	const runner = createHarnessRunner(ctx, bridgePool, transcriptStore, void 0, providerRuntime.getDefaults);
+	const runner = createHarnessRunner(ctx, bridgePool, transcriptStore, void 0, providerRuntime.getDefaults, usageStore);
 	const uiViews = createAntigravityUi({
 		ctx,
 		provider: providerRuntime.provider,
@@ -6818,6 +7272,14 @@ function apply(ctx) {
 		onRuntimeConfigChanged: (agentKey, next) => runner.notifyRuntimeConfigSaved(agentKey, next)
 	});
 	const sopsCompletion = registerSopsCompletion(ctx);
+	if (typeof ctx.conversation?.registerDetailsPolicy === "function") ctx.conversation.registerDetailsPolicy({
+		id: "antigravity-details",
+		title: "Antigravity replies",
+		opensByDefault: (message) => {
+			if (message.audience !== "details") return void 0;
+			return ctx.agents.find(message.authorId)?.type === "com.iloveitaly.antigravity/antigravity" ? true : void 0;
+		}
+	});
 	ctx.effect(() => () => {
 		sopsCompletion.dispose();
 		uiViews.dispose();
@@ -6853,6 +7315,8 @@ function apply(ctx) {
 		summary: (agent) => formatAgentSummary(normalizeConfig(agent.config)),
 		carry: carryConfig,
 		adopt: adoptCarry,
+		readModelSettings: (saved, context) => readAntigravityModelSettings(saved, providerRuntime.getDefaults(), context),
+		settingsProposal: SETTINGS_PROPOSAL_SUPPORT,
 		describeMigration,
 		syncedSettings: {
 			schema: SYNCED_SETTINGS_SCHEMA,
@@ -6864,10 +7328,12 @@ function apply(ctx) {
 			DefaultControl: uiViews.ProviderDefaultControl
 		},
 		Create: uiViews.Create,
+		CreateConfiguration: uiViews.CreateConfiguration,
 		CreateModel: uiViews.CreateModel,
 		createModelReportsReadiness: true,
 		CreateThinking: uiViews.CreateThinking,
 		models: (agent) => providerRuntime.models(agent),
+		usage: (agent, since, signal) => usageStore.readUsage(agent.key, since, signal),
 		tabs: [{
 			id: "settings",
 			title: "Settings",

@@ -19,6 +19,7 @@ import { startBuzzMcpSession, type BuzzMcpSession, type McpToolCallEvent } from 
 import { buildSystemPrompt } from "./prompt.ts";
 import type { AntigravityProviderDefaults } from "./provider.ts";
 import type { TranscriptStore, TurnTranscriptSession } from "./transcript.tsx";
+import { extractTokenUsage, type ExtractedTokenUsage, type UsageStore } from "./usage.ts";
 import {
   DESKTOP_HOST_UNAVAILABLE,
   DISPOSED_RUNTIME_ERROR,
@@ -37,6 +38,7 @@ export type StandaloneTurnDeps = Readonly<{
   ctx: Context;
   bridgePool: AcpBridgePool;
   transcriptStore?: TranscriptStore;
+  usageStore?: UsageStore;
   getProviderDefaults?: () => AntigravityProviderDefaults;
   isDisposed: () => boolean;
   registerActiveTurn: (entry: StandaloneCleanupEntry) => () => void;
@@ -63,7 +65,7 @@ export async function executeStandaloneTurn(
   deps: StandaloneTurnDeps,
   turn: StandaloneTurn<AntigravityConfig>,
 ): Promise<TurnResult> {
-  const { ctx, bridgePool, transcriptStore } = deps;
+  const { ctx, bridgePool, transcriptStore, usageStore } = deps;
   const delivery = turn.delivery;
 
   if (delivery.agent.protection) {
@@ -149,6 +151,7 @@ export async function executeStandaloneTurn(
   let detachAborts: (() => void) | undefined;
   let turnTranscript: TurnTranscriptSession | undefined;
   let latestContextTokens: number | undefined;
+  let latestUpdateUsage: ExtractedTokenUsage | undefined;
   let cancelRequested = false;
   let activeCancel: (() => Promise<void>) | undefined;
   let cancelGraceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -294,13 +297,18 @@ export async function executeStandaloneTurn(
 
     const reportedActionIds = new Set<string>();
     unsubscribeUpdates = client.subscribeSession(currentSessionId, (update) => {
-      if (
-        update.sessionUpdate === "usage_update" &&
-        typeof update.used === "number" &&
-        Number.isFinite(update.used) &&
-        update.used >= 0
-      ) {
-        latestContextTokens = update.used;
+      if (update.sessionUpdate === "usage_update") {
+        if (
+          typeof update.used === "number" &&
+          Number.isFinite(update.used) &&
+          update.used >= 0
+        ) {
+          latestContextTokens = update.used;
+        }
+        const extracted = extractTokenUsage(update);
+        if (extracted) {
+          latestUpdateUsage = extracted;
+        }
       }
       if (update.sessionUpdate === "tool_call") {
         const callId =
@@ -345,6 +353,20 @@ export async function executeStandaloneTurn(
 
     const result = await client.sessionPrompt(currentSessionId, effectivePromptText);
     stopReason = result?.stopReason;
+
+    const observedUsage = extractTokenUsage(result?.usage) ?? latestUpdateUsage;
+    if (observedUsage && usageStore) {
+      const title = activity.getTitle();
+      await usageStore.record({
+        agentKey: delivery.agent.key,
+        sessionId: currentSessionId,
+        model: desiredModel || sessionResult.models?.currentModelId || "antigravity",
+        usage: observedUsage,
+        ...(delivery.channelId ? { channelId: delivery.channelId } : {}),
+        ...(title ? { title } : {}),
+        wake: turn.key,
+      });
+    }
 
     if (cancelRequested || isAborted() || stopReason === "cancelled") {
       outcome = "stopped";

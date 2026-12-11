@@ -1,5 +1,5 @@
-// Vendored type-only @buzz/author contract extracted from block/buzz-app/main
-// (corresponding to Buzz Desktop 1.0.14).
+// Vendored type-only @buzz/author contract extracted from block/buzz-app
+// (corresponding to Buzz Desktop 1.0.15).
 // Runtime capabilities come from the injected Cordis `ctx`; never import
 // `@buzz/author` or `react` at runtime.
 
@@ -416,15 +416,36 @@ declare module "@buzz/author" {
 
   export type PluginBadgeProps = Readonly<{
     children?: ReactNode;
-    tone?:
-      | "neutral"
-      | "accent"
-      | "success"
-      | "warning"
-      | "danger"
-      | "info"
-      | undefined;
-    size?: "sm" | "md" | undefined;
+    tone?: "neutral" | "success" | undefined;
+  }>;
+
+  export type PluginAccordionItem = Readonly<{
+    value: string;
+    title: ReactNode;
+    label?: string | undefined;
+    content?: ReactNode;
+  }>;
+
+  export type PluginAccordionProps = Readonly<{
+    items: readonly PluginAccordionItem[];
+    value?: readonly string[] | undefined;
+    defaultValue?: readonly string[] | undefined;
+    onValueChange?: ((value: string[]) => void) | undefined;
+    variant?: "default" | "settings" | "form" | "section" | undefined;
+    headingLevel?: 2 | 3 | undefined;
+    keepMounted?: boolean | undefined;
+  }>;
+
+  export type PluginValueChipProps = Readonly<{
+    children?: ReactNode;
+    icon?: ReactNode;
+    label?: string | undefined;
+    title?: string | undefined;
+  }>;
+
+  export type PluginSettingsGroupExpandProps = Readonly<{
+    open: boolean;
+    children?: ReactNode;
   }>;
 
   export type PluginRelativeTimeProps = Readonly<{
@@ -446,10 +467,13 @@ declare module "@buzz/author" {
     Badge?: PluginUiControl<PluginBadgeProps>;
     Select?: PluginUiControl<PluginSelectProps>;
     SettingsGroup?: PluginUiControl<PluginSettingsGroupProps>;
+    SettingsGroupExpand?: PluginUiControl<PluginSettingsGroupExpandProps>;
     PreferenceRow?: PluginUiControl<PluginPreferenceRowProps>;
     SwitchPreferenceRow?: PluginUiControl<PluginSwitchPreferenceRowProps>;
     EmptyState?: PluginUiControl<PluginEmptyStateProps>;
     LoadingRegion?: PluginUiControl<PluginLoadingRegionProps>;
+    Accordion?: PluginUiControl<PluginAccordionProps>;
+    ValueChip?: PluginUiControl<PluginValueChipProps>;
     RelativeTime?: PluginUiControl<PluginRelativeTimeProps>;
   }>;
 
@@ -892,6 +916,77 @@ declare module "@buzz/author" {
     unchangedKey?: string;
   }>;
 
+  export type AgentModelResolution = Readonly<
+    | {
+        value: string;
+        source: "configured" | "device" | "provider" | "recommended";
+      }
+    | {
+        unavailable:
+          | "not-loaded"
+          | "unknown"
+          | "remote"
+          | "unsupported"
+          | "execution-unavailable";
+      }
+  >;
+
+  export type AgentModelSettingsContext = Readonly<{
+    execution: "local" | "remote" | "unavailable";
+    synced?: Readonly<Record<string, string>>;
+  }>;
+
+  export type AgentModelSetting = Readonly<
+    (
+      | { source: "configured"; value: string }
+      | { source: "default" | "recommended" | "unavailable" }
+    ) & { resolved?: AgentModelResolution }
+  >;
+
+  export type AgentModelSettings = Readonly<{
+    model: AgentModelSetting;
+    effort: AgentModelSetting;
+    provider?: AgentModelSetting;
+  }>;
+
+  export type AgentSettingsProposalSupport = Readonly<{
+    voice?: true;
+    apps?: true;
+    compactAt?: true | "unprotected";
+    adapterModelAndEffort?: true;
+    resolveRecommended?(): Promise<unknown>;
+  }>;
+
+  export type TokenCounts = Readonly<{
+    input?: number;
+    output?: number;
+    cacheRead?: number;
+    cacheWrite?: number;
+    cacheWrite1h?: number;
+  }>;
+
+  export type UsageObservation = Readonly<{
+    requestId?: string;
+    at: number;
+    model: string;
+    tokens: TokenCounts;
+    cost?: Readonly<{ usd: number; source: string }>;
+  }>;
+
+  export type SessionUsage = Readonly<{
+    id: string;
+    launcherSessionId?: string;
+    revision: string;
+    gaps: readonly string[];
+    channelId?: string;
+    root?: string;
+    title?: string;
+    wake?: string;
+    startedAt: number;
+    lastAt: number;
+    observations: readonly UsageObservation[];
+  }>;
+
   export type Model = Readonly<{
     id: string;
     label: string;
@@ -938,11 +1033,23 @@ declare module "@buzz/author" {
     }>;
     adopt?(carry: Carry, config: Config): Config;
     carry?(config: Config): Carry;
+    readModelSettings?(
+      config: Config,
+      context?: AgentModelSettingsContext,
+    ): AgentModelSettings;
+    settingsProposal?: AgentSettingsProposalSupport;
     describeMigration?(config: Config): readonly AgentMigrationSetting[];
     migrationWarning?: string;
     summary?(agent: Agent<Config>): string;
     Peek?: ComponentType<{ agent: Agent<Config> }>;
     Create?: ComponentType<AgentCreateProps<Config>>;
+    CreateConfiguration?: ComponentType<
+      AgentCreateProps<Config> & {
+        harnessControl: ReactNode;
+        rowsOnly?: boolean;
+        onReadyChange?: (ready: boolean) => void;
+      }
+    >;
     CreateModel?: ComponentType<AgentCreateProps<Config>>;
     createModelReportsReadiness?: boolean;
     CreateThinking?: ComponentType<AgentCreateProps<Config>>;
@@ -951,6 +1058,11 @@ declare module "@buzz/author" {
     sessions?: AgentSessions;
     models?(agent: Agent<Config>): Models | Promise<Models>;
     sessionControls?: SessionControls<Config>;
+    usage?(
+      agent: Agent<Config>,
+      since: number,
+      signal: AbortSignal,
+    ): Promise<readonly SessionUsage[]>;
     syncedSettings?: Readonly<{
       schema: SettingsSchema;
       withSynced(
@@ -1116,9 +1228,36 @@ declare module "@buzz/author" {
     component: ComponentType<ComposerToolProps>;
   }>;
 
+  export type ConversationKind = "solo" | "dm" | "channel";
+
+  export type DetailsPolicyContext = Readonly<{
+    conversationKind: ConversationKind;
+    isLatest: boolean;
+  }>;
+
+  export type ChannelMessage = Readonly<{
+    id: string;
+    channelId: string;
+    authorId: string;
+    createdAt: number;
+    content: string;
+    audience?: "agents" | "details";
+    [key: string]: unknown;
+  }>;
+
+  export type DetailsPolicy = Readonly<{
+    id: string;
+    title: string;
+    opensByDefault(
+      message: ChannelMessage,
+      context: DetailsPolicyContext,
+    ): true | undefined;
+  }>;
+
   export type Conversation = Readonly<{
     registerCompletion(provider: ComposerCompletion): void;
     registerTool?(tool: ComposerTool): void;
+    registerDetailsPolicy?(policy: DetailsPolicy): void;
   }>;
 
   // ---------------------------------------------------------------------------

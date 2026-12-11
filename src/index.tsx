@@ -11,15 +11,18 @@ import {
   MIGRATION_WARNING,
   normalizeConfig,
   PROTECTION_UNAVAILABLE,
+  readAntigravityModelSettings,
+  SETTINGS_PROPOSAL_SUPPORT,
   SKILL_FOLDERS,
   SYNCED_SETTINGS_SCHEMA,
   type AntigravityConfig,
 } from "./config.ts";
 import { createAntigravityProvider } from "./provider.ts";
 import { createHarnessRunner } from "./runner.ts";
-import { registerSopsCompletion } from "./sops-completion.ts";
+import { ANTIGRAVITY_AGENT_TYPE, registerSopsCompletion } from "./sops-completion.ts";
 import { createActivityTab, createTranscriptStore } from "./transcript.tsx";
 import { createAntigravityUi } from "./ui.tsx";
+import { createUsageStore } from "./usage.ts";
 import { resolveWorkspaceDir, validateWorkspaceRelativePath } from "./utils.ts";
 
 export const inject = ["react", "agents", "host", "conversation"] as const;
@@ -28,6 +31,7 @@ export function apply(ctx: Context): void {
   const React = ctx.react;
   const bridgePool = new AcpBridgePool(ctx.host);
   const transcriptStore = createTranscriptStore(ctx.agents.storage);
+  const usageStore = createUsageStore(ctx.agents.storage);
   const providerRuntime = createAntigravityProvider(ctx);
   const runner = createHarnessRunner(
     ctx,
@@ -35,6 +39,7 @@ export function apply(ctx: Context): void {
     transcriptStore,
     undefined,
     providerRuntime.getDefaults,
+    usageStore,
   );
   const uiViews = createAntigravityUi({
     ctx,
@@ -49,6 +54,18 @@ export function apply(ctx: Context): void {
       runner.notifyRuntimeConfigSaved(agentKey, next),
   });
   const sopsCompletion = registerSopsCompletion(ctx);
+
+  if (typeof ctx.conversation?.registerDetailsPolicy === "function") {
+    ctx.conversation.registerDetailsPolicy({
+      id: "antigravity-details",
+      title: "Antigravity replies",
+      opensByDefault: (message) => {
+        if (message.audience !== "details") return undefined;
+        const author = ctx.agents.find(message.authorId);
+        return author?.type === ANTIGRAVITY_AGENT_TYPE ? true : undefined;
+      },
+    });
+  }
 
   ctx.effect(
     () => () => {
@@ -103,6 +120,9 @@ export function apply(ctx: Context): void {
     summary: (agent) => formatAgentSummary(normalizeConfig(agent.config)),
     carry: carryConfig,
     adopt: adoptCarry,
+    readModelSettings: (saved, context) =>
+      readAntigravityModelSettings(saved, providerRuntime.getDefaults(), context),
+    settingsProposal: SETTINGS_PROPOSAL_SUPPORT,
     describeMigration,
     syncedSettings: {
       schema: SYNCED_SETTINGS_SCHEMA,
@@ -114,10 +134,12 @@ export function apply(ctx: Context): void {
       DefaultControl: uiViews.ProviderDefaultControl,
     },
     Create: uiViews.Create,
+    CreateConfiguration: uiViews.CreateConfiguration,
     CreateModel: uiViews.CreateModel,
     createModelReportsReadiness: true,
     CreateThinking: uiViews.CreateThinking,
     models: (agent) => providerRuntime.models(agent),
+    usage: (agent, since, signal) => usageStore.readUsage(agent.key, since, signal),
     tabs: [
       {
         id: "settings",

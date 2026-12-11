@@ -1387,6 +1387,99 @@ describe("Antigravity Create, Settings, AGENTS.md status & Sandbox UI via apply(
       editAction.onSelect();
       assert.equal(configured, 1);
       defaultCtrl.unmount();
+
+      // Buzz 1.0.15 CreateConfiguration, Accordion (AGENTS.md preview), and Badge
+      const v15Harness = createFakeBuzzContext({
+        react: fakeReact.react,
+        capabilities: { ui14: true },
+        existingDirs: ["/Users/test/repo"],
+        files: {
+          "/Users/test/repo/AGENTS.md": "# Reviewer\nReview PRs carefully.\n",
+        },
+        commands: { "agy-version": "1.5.18\n" },
+        onSpawn: () => ({
+          handlers: {
+            "session/new": () => ({
+              sessionId: "ui15-probe",
+              configOptions: [
+                {
+                  id: "model",
+                  category: "model",
+                  currentValue: "gemini-4-neon",
+                  options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }],
+                },
+                {
+                  id: "thought_level",
+                  category: "thought_level",
+                  currentValue: "high",
+                  options: [{ value: "high", name: "High" }],
+                },
+              ],
+            }),
+          },
+        }),
+      });
+      try {
+        await plugin.apply(v15Harness.ctx);
+        const v15Type = v15Harness.getRegisteredType<AntigravityConfig>("antigravity");
+        await v15Type.provider!.check();
+
+        assert.equal(typeof v15Type.CreateConfiguration, "function");
+        const CreateConfigComp = v15Type.CreateConfiguration as (props: unknown) => unknown;
+        const readyChanges: boolean[] = [];
+        const cfgMount = fakeReact.mount(CreateConfigComp, {
+          config: v15Type.defaults().config,
+          disabled: false,
+          onChange: () => {},
+          onReadyChange: (r: boolean) => readyChanges.push(r),
+          harnessControl: fakeReact.react.createElement("div", { "data-harness": "row" }),
+        });
+        await cfgMount.flush();
+        assert.ok(cfgMount.find((n) => n.type === "PluginUi.SettingsGroup"));
+        assert.equal(
+          cfgMount.findAll((n) => n.type === "PluginUi.PreferenceRow").length,
+          2,
+          "CreateConfiguration must render Model and Thinking PreferenceRows",
+        );
+        assert.equal(readyChanges[readyChanges.length - 1], true);
+        cfgMount.unmount();
+
+        // rowsOnly omits the outer SettingsGroup
+        const rowsOnlyMount = fakeReact.mount(CreateConfigComp, {
+          config: v15Type.defaults().config,
+          disabled: false,
+          rowsOnly: true,
+          onChange: () => {},
+          harnessControl: fakeReact.react.createElement("div", { "data-harness": "row" }),
+        });
+        await rowsOnlyMount.flush();
+        assert.equal(rowsOnlyMount.find((n) => n.type === "PluginUi.SettingsGroup"), undefined);
+        assert.equal(rowsOnlyMount.findAll((n) => n.type === "PluginUi.PreferenceRow").length, 2);
+        rowsOnlyMount.unmount();
+
+        // SettingsTab renders Badge + Accordion for AGENTS.md preview
+        const V15Settings = v15Type.tabs![0].component as (props: unknown) => unknown;
+        const sMount = fakeReact.mount(V15Settings, {
+          agent: createFakeAgent(
+            { ...v15Type.defaults().config, workspace: "~/repo" },
+            { key: "agent-ui15" },
+          ),
+          settingsSection: "runtime",
+          save: async () => {},
+        });
+        await sMount.flush();
+        assert.ok(
+          sMount.find((n) => n.type === "PluginUi.Badge" && n.props.tone === "success"),
+          "Found AGENTS.md must render success PluginUi.Badge",
+        );
+        assert.ok(
+          sMount.find((n) => n.type === "PluginUi.Accordion"),
+          "AGENTS.md preview must render PluginUi.Accordion when available",
+        );
+        sMount.unmount();
+      } finally {
+        await v15Harness.dispose();
+      }
     } finally {
       await harness.dispose();
     }

@@ -9,6 +9,7 @@ import type {
   Context,
   Conversation,
   Delivery,
+  DetailsPolicy,
   HarnessConversation,
   HarnessKit,
   HarnessPrompt,
@@ -89,10 +90,13 @@ export function createFakePluginUi(
           Badge: mk("PluginUi.Badge"),
           Select: mk("PluginUi.Select"),
           SettingsGroup: mk("PluginUi.SettingsGroup"),
+          SettingsGroupExpand: mk("PluginUi.SettingsGroupExpand"),
           PreferenceRow: mk("PluginUi.PreferenceRow"),
           SwitchPreferenceRow: mk("PluginUi.SwitchPreferenceRow"),
           EmptyState: mk("PluginUi.EmptyState"),
           LoadingRegion: mk("PluginUi.LoadingRegion"),
+          Accordion: mk("PluginUi.Accordion"),
+          ValueChip: mk("PluginUi.ValueChip"),
           RelativeTime: mk("PluginUi.RelativeTime"),
         }
       : {}),
@@ -145,6 +149,7 @@ export type FakeBuzzContextOptions = {
     subviewUi?: boolean;
     saveButtonUi?: boolean;
     conversation?: boolean;
+    detailsPolicy?: boolean;
   };
   onListFiles?: (
     dir: string,
@@ -171,6 +176,7 @@ export type FakeBuzzHarness = {
   registeredTypes: AgentType<unknown>[];
   registeredCompletions: ComposerCompletion[];
   registeredTools: ComposerTool[];
+  registeredDetailsPolicies: DetailsPolicy[];
   getRegisteredType<Config = unknown>(id?: string): AgentType<Config>;
   setAgents(next: readonly Agent[]): void;
   storageData: Map<string, string>;
@@ -211,6 +217,7 @@ export function createFakeBuzzContext(options: FakeBuzzContextOptions = {}): Fak
     subviewUi: options.capabilities?.subviewUi ?? false,
     saveButtonUi: options.capabilities?.saveButtonUi ?? false,
     conversation: options.capabilities?.conversation ?? true,
+    detailsPolicy: options.capabilities?.detailsPolicy ?? true,
   };
 
   const homeDir = options.homeDir ?? "/Users/test";
@@ -505,11 +512,13 @@ export function createFakeBuzzContext(options: FakeBuzzContextOptions = {}): Fak
   const agentListeners = new Set<() => void>();
   const registeredCompletions: ComposerCompletion[] = [];
   const registeredTools: ComposerTool[] = [];
+  const registeredDetailsPolicies: DetailsPolicy[] = [];
 
   const conversation: Conversation | undefined = caps.conversation
     ? {
         completionEntries: registeredCompletions,
         toolEntries: registeredTools,
+        detailsPolicyEntries: registeredDetailsPolicies,
         registerCompletion(provider: ComposerCompletion) {
           (this as unknown as { completionEntries: ComposerCompletion[] }).completionEntries.push(
             provider,
@@ -518,6 +527,15 @@ export function createFakeBuzzContext(options: FakeBuzzContextOptions = {}): Fak
         registerTool(tool: ComposerTool) {
           (this as unknown as { toolEntries: ComposerTool[] }).toolEntries.push(tool);
         },
+        ...(caps.detailsPolicy
+          ? {
+              registerDetailsPolicy(policy: DetailsPolicy) {
+                (
+                  this as unknown as { detailsPolicyEntries: DetailsPolicy[] }
+                ).detailsPolicyEntries.push(policy);
+              },
+            }
+          : {}),
       } as Conversation
     : undefined;
 
@@ -703,6 +721,7 @@ export function createFakeBuzzContext(options: FakeBuzzContextOptions = {}): Fak
     registeredTypes,
     registeredCompletions,
     registeredTools,
+    registeredDetailsPolicies,
     getRegisteredType<Config = unknown>(id = "antigravity"): AgentType<Config> {
       const found = registeredTypes.find((t) => t.id === id);
       if (!found) {

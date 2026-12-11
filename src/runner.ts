@@ -48,6 +48,7 @@ import type { AntigravityProviderDefaults } from "./provider.ts";
 import { createSessionControls } from "./session-controls.ts";
 import { executeStandaloneTurn } from "./standalone.ts";
 import type { TranscriptStore } from "./transcript.tsx";
+import { extractTokenUsage, type ExtractedTokenUsage, type UsageStore } from "./usage.ts";
 import {
   DESKTOP_HOST_UNAVAILABLE,
   isDesktopHost,
@@ -183,6 +184,7 @@ export function createHarnessRunner(
   transcriptStore?: TranscriptStore,
   bindings = createConversationBindingStore(ctx.agents.storage),
   getProviderDefaults?: () => AntigravityProviderDefaults,
+  usageStore?: UsageStore,
 ): HarnessRunner {
   const kit = ctx.agents.harness;
   const activeTurns = new Set<ActiveTurnCleanup>();
@@ -728,6 +730,7 @@ export function createHarnessRunner(
       const currentSessionId = sessionId;
       let actionCorrelated = true;
       const reportedActionIds = new Set<string>();
+      let latestUpdateUsage: ExtractedTokenUsage | undefined;
       unsubscribeUpdates = client.subscribeSession(sessionId, (update) => {
         if (
           pendingFinalToolCallId &&
@@ -743,13 +746,18 @@ export function createHarnessRunner(
             // Best-effort cancel after final send completed.
           });
         }
-        if (
-          update.sessionUpdate === "usage_update" &&
-          typeof update.used === "number" &&
-          Number.isFinite(update.used) &&
-          update.used >= 0
-        ) {
-          latestContextTokens = update.used;
+        if (update.sessionUpdate === "usage_update") {
+          if (
+            typeof update.used === "number" &&
+            Number.isFinite(update.used) &&
+            update.used >= 0
+          ) {
+            latestContextTokens = update.used;
+          }
+          const extracted = extractTokenUsage(update);
+          if (extracted) {
+            latestUpdateUsage = extracted;
+          }
         }
         if (actionCorrelated && update.sessionUpdate === "tool_call") {
           const callId =
@@ -857,6 +865,28 @@ export function createHarnessRunner(
                 latestPromptCancelled = result?.stopReason === "cancelled";
                 promptError = undefined;
               }
+              const observedUsage = extractTokenUsage(result?.usage) ?? latestUpdateUsage;
+              latestUpdateUsage = undefined;
+              if (
+                observedUsage &&
+                usageStore &&
+                currentAgentRetireGeneration(delivery.agent.key) === turnAgentRetireGeneration
+              ) {
+                const title = activity.getTitle();
+                return usageStore.record({
+                  agentKey: delivery.agent.key,
+                  sessionId: currentSessionId,
+                  model:
+                    activeTurn.model ||
+                    sessionResult.models?.currentModelId ||
+                    "antigravity",
+                  usage: observedUsage,
+                  channelId: currentConversation.channel,
+                  ...(currentConversation.root ? { root: currentConversation.root } : {}),
+                  ...(title ? { title } : {}),
+                });
+              }
+              return undefined;
             },
             (err) => {
               if (seq === latestPromptSeq) {
@@ -1314,6 +1344,7 @@ export function createHarnessRunner(
     }
     await bindings.clearAgent(agentKey);
     await transcriptStore?.retire(agentKey);
+    await usageStore?.clearAgent(agentKey);
     sessionControlsRuntime.notify();
   }
 
@@ -1350,6 +1381,7 @@ export function createHarnessRunner(
         ctx,
         bridgePool,
         transcriptStore,
+        usageStore,
         getProviderDefaults,
         isDisposed: () => disposed,
         registerActiveTurn: (entry) => {

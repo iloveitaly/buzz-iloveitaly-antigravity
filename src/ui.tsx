@@ -10,10 +10,13 @@ import type {
   HarnessScope,
   Model,
   Models,
+  PluginAccordionItem,
+  PluginBadgeProps,
   PluginButtonProps,
   PluginFieldProps,
   PluginInputProps,
   PluginMenuItem,
+  PluginPreferenceRowProps,
   PluginSelectOption,
   PluginSwitchPreferenceRowProps,
   PluginSwitchProps,
@@ -50,8 +53,15 @@ export type AntigravityUiDeps = Readonly<{
   ) => Promise<void>;
 }>;
 
+export type AntigravityCreateConfigurationProps = AgentCreateProps<AntigravityConfig> & {
+  harnessControl: ReactNode;
+  rowsOnly?: boolean;
+  onReadyChange?: (ready: boolean) => void;
+};
+
 export type AntigravityUiViews = Readonly<{
   Create: ComponentType<AgentCreateProps<AntigravityConfig>>;
+  CreateConfiguration: ComponentType<AntigravityCreateConfigurationProps>;
   CreateModel: ComponentType<AgentCreateProps<AntigravityConfig>>;
   CreateThinking: ComponentType<AgentCreateProps<AntigravityConfig>>;
   SettingsTab: ComponentType<AgentViewProps<AntigravityConfig>>;
@@ -416,6 +426,27 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
       return null;
     }
 
+    const previewBlock =
+      showPreview && status?.status === "found" && status.preview ? (
+        <pre
+          style={{
+            margin: "6px 0 0",
+            padding: "8px 10px",
+            borderRadius: "var(--radius-control, 8px)",
+            border: "1px solid var(--border-standard, rgba(255, 255, 255, 0.12))",
+            background: "var(--surface-inset, rgba(255, 255, 255, 0.04))",
+            fontSize: "12px",
+            lineHeight: 1.4,
+            whiteSpace: "pre-wrap",
+            wordBreak: "break-word",
+            maxHeight: "180px",
+            overflowY: "auto",
+          }}
+        >
+          {status.preview}
+        </pre>
+      ) : null;
+
     return (
       <div
         role="status"
@@ -427,30 +458,30 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
           color: "var(--text-subtle, inherit)",
         }}
       >
-        <span>{message}</span>
-        {showPreview && status?.status === "found" && status.preview ? (
-          <details>
-            <summary style={{ cursor: "pointer", userSelect: "none" }}>
-              Preview AGENTS.md
-            </summary>
-            <pre
-              style={{
-                margin: "6px 0 0",
-                padding: "8px 10px",
-                borderRadius: "var(--radius-control, 8px)",
-                border: "1px solid var(--border-standard, rgba(255, 255, 255, 0.12))",
-                background: "var(--surface-inset, rgba(255, 255, 255, 0.04))",
-                fontSize: "12px",
-                lineHeight: 1.4,
-                whiteSpace: "pre-wrap",
-                wordBreak: "break-word",
-                maxHeight: "180px",
-                overflowY: "auto",
-              }}
-            >
-              {status.preview}
-            </pre>
-          </details>
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: "6px",
+            flexWrap: "wrap",
+          }}
+        >
+          {status?.status === "found" ? (
+            <UiBadge tone="success">AGENTS.md</UiBadge>
+          ) : null}
+          <span>{message}</span>
+        </div>
+        {previewBlock ? (
+          <UiAccordion
+            variant="form"
+            items={[
+              {
+                value: "agents-md-preview",
+                title: "Preview AGENTS.md",
+                content: previewBlock,
+              },
+            ]}
+          />
         ) : null}
       </div>
     );
@@ -664,6 +695,84 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
     return (
       <div className="buzz-settings-group" data-layout={layout}>
         {children}
+      </div>
+    );
+  }
+
+  function UiBadge(props: PluginBadgeProps) {
+    const ui = readPluginUi(ctx);
+    if (typeof ui?.Badge === "function") {
+      return <ui.Badge {...props} />;
+    }
+    return (
+      <span
+        className="buzz-badge"
+        data-tone={props.tone ?? "neutral"}
+        style={{
+          display: "inline-flex",
+          alignItems: "center",
+          padding: "1px 6px",
+          borderRadius: "var(--radius-capsule, 999px)",
+          fontSize: "11px",
+          fontWeight: 500,
+          background: "var(--affordance-subtle, rgba(255, 255, 255, 0.08))",
+          color: "var(--text-standard, inherit)",
+        }}
+      >
+        {props.children}
+      </span>
+    );
+  }
+
+  function UiAccordion({
+    items,
+    variant = "form",
+  }: Readonly<{
+    items: readonly PluginAccordionItem[];
+    variant?: "default" | "settings" | "form" | "section";
+  }>) {
+    const ui = readPluginUi(ctx);
+    if (typeof ui?.Accordion === "function") {
+      return <ui.Accordion items={items} variant={variant} />;
+    }
+    return (
+      <>
+        {items.map((item) => (
+          <details key={item.value}>
+            <summary style={{ cursor: "pointer", userSelect: "none" }}>
+              {item.title}
+            </summary>
+            {item.content}
+          </details>
+        ))}
+      </>
+    );
+  }
+
+  function UiPreferenceRow(props: PluginPreferenceRowProps) {
+    const ui = readPluginUi(ctx);
+    if (typeof ui?.PreferenceRow === "function") {
+      return <ui.PreferenceRow {...props} />;
+    }
+    return (
+      <div
+        className="buzz-preference-row"
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: "var(--space-3, 12px)",
+        }}
+      >
+        <div className="buzz-preference-row-content">
+          <span className="buzz-preference-row-label">{props.title}</span>
+          {props.subtitle ? (
+            <span className="buzz-preference-row-description">{props.subtitle}</span>
+          ) : null}
+        </div>
+        {props.trailing ? (
+          <div className="buzz-preference-row-trailing">{props.trailing}</div>
+        ) : null}
       </div>
     );
   }
@@ -1128,6 +1237,59 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
         />
       </div>
     );
+  }
+
+  function CreateConfiguration({
+    harnessControl,
+    rowsOnly,
+    onReadyChange,
+    agent,
+    ...rest
+  }: AntigravityCreateConfigurationProps) {
+    const config = readEditableConfig(rest.config);
+    const snap = useProviderSnapshot();
+    const { catalog } = useModelsCatalog(agent, config, snap.readiness);
+
+    const ready =
+      snap.readiness === "ready" ||
+      (snap.readiness !== "attention" && catalog.models.length > 0);
+
+    React.useEffect(() => {
+      onReadyChange?.(ready);
+    }, [ready]);
+
+    const rows = (
+      <>
+        {harnessControl}
+        <UiPreferenceRow
+          title="Model"
+          trailing={
+            <CreateModel
+              {...rest}
+              {...(agent ? { agent } : {})}
+              showEffort={false}
+              onReadyChange={undefined}
+            />
+          }
+        />
+        <UiPreferenceRow
+          title="Thinking"
+          trailing={
+            <CreateThinking
+              {...rest}
+              {...(agent ? { agent } : {})}
+              onReadyChange={undefined}
+            />
+          }
+        />
+      </>
+    );
+
+    if (rowsOnly) {
+      return rows;
+    }
+
+    return <UiSettingsGroup layout="rows">{rows}</UiSettingsGroup>;
   }
 
   function Create(props: AgentCreateProps<AntigravityConfig>) {
@@ -2245,16 +2407,22 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
               }}
             />
 
-            <p
+            <div
               role="status"
               style={{
-                margin: 0,
+                display: "flex",
+                alignItems: "center",
+                gap: "var(--space-2, 8px)",
+                flexWrap: "wrap",
                 fontSize: "13px",
                 color: "var(--text-subtle, inherit)",
               }}
             >
-              {`Antigravity CLI${version ? ` ${version}` : ""} · Ready. Reuses your local agy sign-in (never stores API keys).`}
-            </p>
+              <UiBadge tone="success">Ready</UiBadge>
+              <span>
+                {`Antigravity CLI${version ? ` ${version}` : ""} · Ready. Reuses your local agy sign-in (never stores API keys).`}
+              </span>
+            </div>
 
             {saveError ? (
               <p role="alert" className="buzz-field-error" style={{ margin: 0 }}>
@@ -2337,6 +2505,7 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
 
   return {
     Create,
+    CreateConfiguration,
     CreateModel,
     CreateThinking,
     SettingsTab,

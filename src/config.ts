@@ -1,5 +1,10 @@
 import type {
   AgentMigrationSetting,
+  AgentModelResolution,
+  AgentModelSetting,
+  AgentModelSettings,
+  AgentModelSettingsContext,
+  AgentSettingsProposalSupport,
   Carry,
   HarnessScope,
 } from "@buzz/author";
@@ -49,6 +54,58 @@ export const SYNCED_SETTINGS_SCHEMA = {
   effort: "string",
   scope: ["thread", "channel"],
 } as const;
+
+export const SETTINGS_PROPOSAL_SUPPORT: AgentSettingsProposalSupport = Object.freeze({});
+
+export function readAntigravityModelSettings(
+  rawConfig: Partial<AntigravityConfig> | undefined,
+  providerDefaults?: Readonly<{ model: string; effort: string }>,
+  context?: Partial<AgentModelSettingsContext>,
+): AgentModelSettings {
+  const saved = normalizeConfig(rawConfig);
+  const execution = context?.execution ?? "local";
+  const unavailable =
+    execution === "unavailable"
+      ? ("execution-unavailable" as const)
+      : execution === "remote"
+        ? ("remote" as const)
+        : undefined;
+
+  const configuredModel = saved.model.trim();
+  const routeSelected = isRouteModel(configuredModel);
+  const configuredEffort = routeSelected ? "" : saved.effort.trim();
+  const deviceModel = launchModelForConfig(providerDefaults?.model ?? "");
+  const deviceEffort =
+    !routeSelected && (!configuredModel || configuredModel === deviceModel)
+      ? (providerDefaults?.effort.trim() ?? "")
+      : "";
+
+  const resolvedModel: AgentModelResolution = unavailable
+    ? { unavailable }
+    : configuredModel
+      ? { value: configuredModel, source: "configured" }
+      : deviceModel
+        ? { value: deviceModel, source: "device" }
+        : { unavailable: "unknown" };
+
+  const resolvedEffort: AgentModelResolution = unavailable
+    ? { unavailable }
+    : configuredEffort
+      ? { value: configuredEffort, source: "configured" }
+      : deviceEffort
+        ? { value: deviceEffort, source: "device" }
+        : { unavailable: "unknown" };
+
+  const model: AgentModelSetting = configuredModel
+    ? { source: "configured", value: configuredModel, resolved: resolvedModel }
+    : { source: "default", resolved: resolvedModel };
+
+  const effort: AgentModelSetting = configuredEffort
+    ? { source: "configured", value: configuredEffort, resolved: resolvedEffort }
+    : { source: "default", resolved: resolvedEffort };
+
+  return { model, effort };
+}
 
 export const ROUTE_MODEL_PREFIX = "route:";
 

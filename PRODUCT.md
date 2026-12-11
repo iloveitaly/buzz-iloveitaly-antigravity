@@ -10,7 +10,7 @@
 
 Core goals:
 - **One plugin, many specialized agents:** Install the plugin once and spin up as many distinct Buzz agents as needed, each anchored to its own local working directory (`pwd`) and `AGENTS.md` persona/instructions.
-- **Native Buzz ergonomics:** Agents feel like built-in Buzz agents—supporting channels, threads, DMs, Solo chats, live activity bubbles, transcripts, session controls, composer completions, and Buzz 1.0.14 native design-system controls.
+- **Native Buzz ergonomics:** Agents feel like built-in Buzz agents—supporting channels, threads, DMs, Solo chats, live activity bubbles, transcripts, usage reporting, session controls, composer completions, and Buzz 1.0.15 native design-system controls.
 - **Local-first control & transparency:** Everything runs locally via the user's signed-in Antigravity CLI without storing API keys in Buzz, and users always have clear visibility into what each agent is doing.
 
 ---
@@ -30,16 +30,19 @@ Core goals:
 - Typing `sops/` in the Buzz composer surfaces Markdown SOP files from the addressed agent's workspace, complete with short summaries.
 - Suggestions stay strictly scoped to a single addressed Antigravity agent and are never merged across different agents.
 
-### Conversation Continuity, Session Controls & Activity Transcripts
+### Conversation Continuity, Session Controls, Usage & Activity Transcripts
 - Conversations persist across turns (scoped per **thread** by default, or per **channel** when configured).
-- Supports Buzz's native session controls: **Stop** (interrupt active or queued work), **New session** (start fresh without deleting chat history), and **Compact** (compress long-running context).
+- Supports Buzz's native session controls: **Stop** (interrupt active or queued work, including from another device or the end-of-chat typing bubble), **New session** (start fresh without deleting chat history), and **Compact** (compress long-running context).
 - Provides a per-agent **Activity** view showing live and historical turns per conversation, with clickable conversation links inside transcripts and isolated activity lookup for routed subthread invocations.
+- Reports per-session token usage (for both conversations and standalone watch/timer runs) to Buzz's Usage view whenever Antigravity reports token counts, without spawning background processes.
+- Long detailed replies from Antigravity agents expand in full by default in conversations so users can read them immediately without clicking "Show more" (while still honoring manual folding).
 - Recovers cleanly from expired local Antigravity sign-ins by surfacing sign-in guidance and refreshing the agent session on the next turn without requiring a Buzz restart.
 - Supports Buzz **watches** and **timers** as isolated standalone turns that do not interfere with ongoing chat conversations.
 
 ### Dynamic Models, Thinking Levels & Routing
 - Discovers available models and thinking levels directly from the user's local Antigravity installation.
-- Supports provider-wide defaults, per-agent defaults, per-message composer overrides (carried stickily through a conversation), and Buzz model-routing selections.
+- Supports provider-wide defaults, per-agent defaults, per-message composer overrides (carried stickily through a conversation), unified New Agent configuration rows, and Buzz model-routing selections.
+- Exposes model and thinking settings cleanly for agent inspection and settings-change proposals from other Buzz agents and workflows.
 
 ### Follow-Up Messages: Steer vs. Queue & Visual Cues
 - **Steer by default:** Sending a follow-up message while an agent is actively working steers the active turn immediately, provided the runtime settings (model, thinking level, workspace, sandbox, and prompt flags) still match.
@@ -71,6 +74,10 @@ Core goals:
   - Emoji reactions publish persistent Nostr events visible to everyone in shared channels, add relay/audit-log noise for transient transport state, and introduce async cleanup edge cases.
   - If a persistent scrollback marker for steered messages is ever needed in the future, it should only be introduced as an explicit opt-in setting rather than default behavior.
 
+### Auto-expand long Antigravity replies by default
+- **Decision:** Long detailed messages authored by Antigravity agents open in full by default in channels, DMs, and Solo chats, while leaving human and non-Antigravity messages untouched.
+- **Rationale:** Coding-agent responses (plans, diffs, test summaries) are usually meant to be read immediately in chat rather than hidden behind a collapsed preview; users can still fold any message manually.
+
 ### Full access by default with opt-in per-agent OS sandbox
 - **Decision:** Default new agents to **Full access** (unsandboxed) and offer an explicit **Sandbox** toggle per agent.
 - **Rationale:** Workspace-driven `AGENTS.md` workflows routinely rely on local tooling, git, builds, and network access. Defaulting to Full access avoids silent breakage out of the box while keeping OS-level sandboxing one toggle away for untrusted or restricted workflows.
@@ -83,6 +90,6 @@ Core goals:
 
 ## 4. Non-Goals & Boundaries
 
-- **Desktop-local only:** This plugin runs the user's local `agy` CLI (optimized for Buzz Desktop 1.0.14+ with graceful fallbacks on older hosts) and does not target web-only or hosted execution environments.
+- **Desktop-local only:** This plugin runs the user's local `agy` CLI (optimized for Buzz Desktop 1.0.15+ with graceful fallbacks on older hosts) and does not target web-only or hosted execution environments.
 - **No credential storage:** Buzz never collects or stores Antigravity or Gemini API keys; authentication lives with the user's local CLI environment.
 - **No protected-agent containment claim:** Because Antigravity executes as an external local harness, it refuses Buzz's native protected-agent mode rather than offering weak or misleading containment.
