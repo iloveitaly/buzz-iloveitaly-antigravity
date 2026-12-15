@@ -9,6 +9,10 @@ import type {
 } from "@buzz/author";
 import type { AntigravityConfig } from "../src/config.ts";
 import {
+  extractSentEventIdFromMcpResult,
+  extractSentEventIds,
+} from "../src/mcp-wrapper.ts";
+import {
   createFakeAgent,
   createFakeAgentHandle,
   createFakeBuzzContext,
@@ -1326,5 +1330,25 @@ describe("Live Activity Transcript Recording & Viewer", () => {
     } finally {
       await harness.dispose();
     }
+  });
+
+  it("extracts sent event IDs from Buzz 1.0.18 buzz-mcp send/reply_in_subthread message-link results", () => {
+    const idA = "a".repeat(64);
+    const idB = "b".repeat(64);
+
+    // Legacy 1.0.17 format
+    assert.deepEqual(extractSentEventIds(`sent ${idA}`), [idA]);
+
+    // Buzz 1.0.18 (#5385) format with buzz://message deep link
+    const channelLink = `sent ${idA} · buzz://message?channel=ch-1&id=${idA}`;
+    const threadLink = `sent ${idB} · buzz://message?channel=ch-1&id=${idB}&thread=${idA}`;
+    assert.deepEqual(extractSentEventIds(channelLink), [idA]);
+    assert.deepEqual(extractSentEventIds(threadLink), [idB]);
+    assert.equal(
+      extractSentEventIdFromMcpResult({
+        content: [{ type: "text", text: threadLink }],
+      }),
+      idB,
+    );
   });
 });

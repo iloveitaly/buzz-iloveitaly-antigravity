@@ -49,6 +49,7 @@ describe("Build contract & API v1 manifest", () => {
     assert.equal(manifest.id, "com.iloveitaly.antigravity");
     assert.equal(manifest.name, "Antigravity");
     assert.equal(manifest.apiVersion, 1);
+    assert.deepEqual(manifest.updates, { defaultEnabled: true });
 
     const discovery = manifest.discovery as Record<string, unknown> | undefined;
     assert.ok(discovery && typeof discovery === "object", "manifest.discovery must be an object");

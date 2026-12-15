@@ -563,6 +563,7 @@ describe("Agent-specific sops/ Markdown autocomplete", () => {
       await plugin.apply(harness.ctx);
       const completion = harness.registeredCompletions[0];
       assert.deepEqual(completion.endKeys, []);
+      assert.equal(completion.style, "mention");
 
       const CompletionComp = completion.component as (
         props: ComposerCompletionProps,

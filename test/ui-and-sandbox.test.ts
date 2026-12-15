@@ -1480,6 +1480,32 @@ describe("Antigravity Create, Settings, AGENTS.md status & Sandbox UI via apply(
       } finally {
         await v15Harness.dispose();
       }
+
+      // Buzz 1.0.18 (#5429): ProviderDialogBody renders warning PluginUi.Badge when readiness is "attention"
+      const attentionHarness = createFakeBuzzContext({
+        react: fakeReact.react,
+        capabilities: { ui14: true },
+        commands: { "agy-version": null },
+      });
+      try {
+        await plugin.apply(attentionHarness.ctx);
+        const attentionType = attentionHarness.getRegisteredType<AntigravityConfig>("antigravity");
+        await attentionType.provider!.check();
+        assert.equal(attentionType.provider!.snapshot().readiness, "attention");
+
+        const DialogBody = attentionType.provider!.DialogBody as (props: {
+          onClose: () => void;
+        }) => unknown;
+        const dMount = fakeReact.mount(DialogBody, { onClose: () => {} });
+        await dMount.flush();
+        assert.ok(
+          dMount.find((n) => n.type === "PluginUi.Badge" && n.props.tone === "warning"),
+          "ProviderDialogBody must render warning PluginUi.Badge when setup needs attention",
+        );
+        dMount.unmount();
+      } finally {
+        await attentionHarness.dispose();
+      }
     } finally {
       await harness.dispose();
     }

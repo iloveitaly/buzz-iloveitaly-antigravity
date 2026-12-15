@@ -579,6 +579,7 @@ export function registerSopsCompletion(ctx: Context): SopsCompletionRuntime {
     id: "antigravity-sops",
     title: "SOPs",
     endKeys: [],
+    style: "mention",
     match: ({ text, start, end }) => (start === end ? sopsQuery(text, start) : null),
     component: SopCompletion,
   });

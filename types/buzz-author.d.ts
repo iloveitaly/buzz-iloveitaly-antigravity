@@ -1,5 +1,5 @@
 // Vendored type-only @buzz/author contract extracted from block/buzz-app
-// (corresponding to Buzz Desktop 1.0.15).
+// (corresponding to Buzz Desktop 1.0.18).
 // Runtime capabilities come from the injected Cordis `ctx`; never import
 // `@buzz/author` or `react` at runtime.
 
@@ -331,6 +331,7 @@ declare module "@buzz/author" {
       icon?: ReactElement | undefined;
       disabled?: boolean | undefined;
       align?: "start" | "end" | undefined;
+      tooltip?: string | ReactElement | false | undefined;
     } & (
       | { label: string; "aria-label"?: string | undefined }
       | { label?: undefined; "aria-label": string }
@@ -414,9 +415,11 @@ declare module "@buzz/author" {
     statusVisibility?: "visible" | "screen-reader" | undefined;
   }>;
 
+  export type BadgeTone = "neutral" | "success" | "warning" | "danger";
+
   export type PluginBadgeProps = Readonly<{
     children?: ReactNode;
-    tone?: "neutral" | "success" | undefined;
+    tone?: BadgeTone | undefined;
   }>;
 
   export type PluginAccordionItem = Readonly<{
@@ -992,6 +995,7 @@ declare module "@buzz/author" {
     label: string;
     efforts: readonly Effort[];
     effort?: string;
+    resolvedModel?: string;
   }>;
 
   export type Models = Readonly<{
@@ -1100,6 +1104,7 @@ declare module "@buzz/author" {
     agents: readonly Agent[];
     running: readonly Agent[];
     interrupted: readonly Agent[];
+    resumedAutomatically?: boolean;
     error?: string;
   }>;
 
@@ -1198,6 +1203,7 @@ declare module "@buzz/author" {
     title: string;
     order?: number;
     endKeys?: readonly string[];
+    style?: "emoji" | "mention" | "channel";
     match(
       observation: ComposerObservation,
       context: CompletionContext,

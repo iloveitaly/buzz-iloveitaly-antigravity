@@ -4322,6 +4322,7 @@ function registerSopsCompletion(ctx) {
 		id: "antigravity-sops",
 		title: "SOPs",
 		endKeys: [],
+		style: "mention",
 		match: ({ text, start, end }) => start === end ? sopsQuery(text, start) : null,
 		component: SopCompletion
 	});
@@ -7187,14 +7188,19 @@ function createAntigravityUi(deps) {
 			display: "flex",
 			flexDirection: "column",
 			gap: "var(--space-3, 12px)"
-		} }, /* @__PURE__ */ React.createElement("p", {
+		} }, /* @__PURE__ */ React.createElement("div", {
 			role: snap.readiness === "attention" ? "alert" : "status",
 			style: {
-				margin: 0,
-				fontSize: "14px",
-				fontWeight: 600
+				display: "flex",
+				alignItems: "center",
+				gap: "var(--space-2, 8px)",
+				flexWrap: "wrap"
 			}
-		}, statusHeading), !checking ? /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("p", { style: {
+		}, snap.readiness === "attention" ? /* @__PURE__ */ React.createElement(UiBadge, { tone: "warning" }, "Attention") : null, /* @__PURE__ */ React.createElement("p", { style: {
+			margin: 0,
+			fontSize: "14px",
+			fontWeight: 600
+		} }, statusHeading)), !checking ? /* @__PURE__ */ React.createElement(React.Fragment, null, /* @__PURE__ */ React.createElement("p", { style: {
 			margin: 0,
 			fontSize: "13px",
 			lineHeight: 1.5,

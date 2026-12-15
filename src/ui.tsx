@@ -2432,12 +2432,22 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
           </form>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: "var(--space-3, 12px)" }}>
-            <p
+            <div
               role={snap.readiness === "attention" ? "alert" : "status"}
-              style={{ margin: 0, fontSize: "14px", fontWeight: 600 }}
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: "var(--space-2, 8px)",
+                flexWrap: "wrap",
+              }}
             >
-              {statusHeading}
-            </p>
+              {snap.readiness === "attention" ? (
+                <UiBadge tone="warning">Attention</UiBadge>
+              ) : null}
+              <p style={{ margin: 0, fontSize: "14px", fontWeight: 600 }}>
+                {statusHeading}
+              </p>
+            </div>
             {!checking ? (
               <>
                 <p
