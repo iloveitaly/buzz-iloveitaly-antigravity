@@ -14,8 +14,9 @@ description: >-
 
 Systematically inspect upstream `block/buzz-app` changes between this plugin's
 current target Buzz version and a newer Buzz Desktop release, filter for
-capabilities external plugins can actually use, report findings clearly, and
-implement approved updates safely.
+capabilities external plugins can actually use, immediately adopt beneficial and
+version-keeping updates, verify and reload the plugin, commit and push the
+changes, and report the full 3-bucket summary.
 
 For the exact upstream contract file map, `gh api` commands, and known
 bundled-only traps, read
@@ -59,7 +60,7 @@ Never rely on memory or stale notes for what the plugin already supports.
 
 ### 3. Filter External-Safe APIs from Bundled-Only and CLI Traps
 
-Before recommending any new capability, verify two boundaries:
+Before adopting any new capability, verify two boundaries:
 
 1. **External vs. bundled plugin access:** Many fields on `AgentType`, `Host`,
    and `PluginManifest` are restricted to bundled plugins at runtime. Always
@@ -67,7 +68,7 @@ Before recommending any new capability, verify two boundaries:
    (`src-tauri/src/` checks like `revision != "bundled"` or private Tauri
    `invoke(...)` commands) that an external plugin can actually call the full
    end-to-end flow (not just render settings UI for secrets it cannot read).
-2. **Local `buzzodz` manifest compatibility:** Before recommending a new key in
+2. **Local `buzzodz` manifest compatibility:** Before adding a new key to
    `manifest.json` (such as `minBuzzVersion` or a newly added `host` grant),
    verify that the user's installed `buzzodz` binary recognizes it:
    ```sh
@@ -79,25 +80,30 @@ Before recommending any new capability, verify two boundaries:
    `typeof ctx.host?.listFiles === "function"`) so the plugin upgrades gracefully
    on newer Buzz builds without breaking older hosts or `buzzodz`.
 
-### 4. Present a Structured Triage Report (Before Editing)
+### 4. Triage Findings and Adopt Beneficial Updates Immediately
 
-Unless the user explicitly instructed to implement everything immediately,
-report findings first in three clear buckets:
+Categorize findings into three clear buckets:
 
-1. **Worth Adopting in This Plugin** — Concrete API upgrades, UI alignments, or
-   bug fixes with exact local file references, expected UX impact, and any
-   compatibility caveats.
+1. **Adopted in This Plugin** — Concrete API upgrades, vendored type syncs
+   (to keep `types/buzz-author.d.ts` current with the target Buzz version), UI
+   alignments, or bug fixes that are clearly beneficial or keep the plugin up
+   to date with the latest Buzz release.
 2. **Free Improvements Inherited Automatically** — Host, runner, activity-bubble,
    or MCP fixes that improve this plugin with zero code changes.
 3. **Not Applicable or Bundled-Only** — Explicitly list tempting upstream
    features that are bundled-only (with the exact reason) or unrelated to an
    agent harness, so the user knows they were evaluated and intentionally skipped.
 
-Wait for the user to confirm which items to implement.
+Unless the user asks for an audit-only report or an update involves a major
+behavioral/product tradeoff (such as publishing new chat messages or changing
+manifest host permissions), **implement the beneficial and version-keeping
+updates from bucket 1 immediately** (Steps 5–6), commit and push them, and
+present the 3-bucket summary once verified and reloaded. Only pause for
+confirmation on optional or product-tradeoff items.
 
-### 5. Implement Approved Changes
+### 5. Implement Beneficial & Version-Keeping Changes
 
-When implementing:
+When implementing (default behavior unless the user asked for an audit only):
 
 1. **Sync vendored types first:** Update `types/buzz-author.d.ts` (including its
    top Buzz Desktop version comment) to match the exact upstream types at
@@ -116,7 +122,7 @@ When implementing:
    workflow, default behavior, or UX design decision in `PRODUCT.md` without
    adding deep technical details.
 
-### 6. Verify, Rebuild, and Reload
+### 6. Verify, Rebuild, Reload, Commit, and Push
 
 Run the full verification and reload sequence:
 
@@ -130,4 +136,8 @@ buzzodz plugin reload com.iloveitaly.antigravity
 - Confirm all test suites pass and `plugin.js` is freshly rebuilt.
 - Confirm `buzzodz plugin reload` succeeds cleanly (if `manifest.json` changed
   host permissions, note whether Buzz requires an in-app **Update** / reinstall).
-- Leave git commits to the user unless they explicitly ask to commit.
+- Automatically stage and commit all sync changes using a conventional commit
+  message (e.g., `feat: align plugin with Buzz Desktop 1.0.X`), then push to
+  the configured git remote (`git push`). If no git remote is configured yet,
+  report that the commit succeeded locally and `git push` was skipped due to a
+  missing remote.
