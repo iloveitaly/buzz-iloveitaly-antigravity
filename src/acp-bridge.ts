@@ -154,7 +154,7 @@ function choosePermissionOption(
 export const AUTH_REQUIRED_ERROR_CODE = -32000;
 
 export const AUTH_REQUIRED_GUIDANCE =
-  "Authentication required — sign in with `agy` or `agy acp --login` in your terminal (or set `GEMINI_API_KEY`), then try again.";
+  "Authentication required — sign in with `agy` or `agy acp --login` in your terminal (or set `GEMINI_API_KEY`). Buzz offers to resume interrupted requests once Antigravity is signed back in.";
 
 export function isAuthRequiredError(error: unknown): boolean {
   return error instanceof AcpRpcError && error.code === AUTH_REQUIRED_ERROR_CODE;
@@ -210,7 +210,10 @@ export function detectMise(host: Host): Promise<boolean> {
 export class AcpClient {
   private readonly proc: HostProcess;
   private readonly readOnly: boolean;
-  private lineBuffer = "";
+  private readonly stdoutParts: string[] = [];
+  private stdoutBufferedBytes = 0;
+  private readingStdout = false;
+  private nestedStdout: string[] | undefined;
   private stderrBuffer = "";
   private nextId = 1;
   private alive = true;
@@ -616,6 +619,8 @@ export class AcpClient {
   async kill(): Promise<void> {
     if (!this.alive) return;
     this.alive = false;
+    this.stdoutParts.length = 0;
+    this.stdoutBufferedBytes = 0;
     this.cancelledSessions.clear();
     this.sessionConfigOptions.clear();
     this.rejectAllPending(new Error("ACP Bridge process terminated"));
@@ -688,18 +693,73 @@ export class AcpClient {
   }
 
   private handleStdout(chunk: string): void {
-    this.lineBuffer += chunk;
-    while (true) {
-      const newlineIndex = this.lineBuffer.indexOf("\n");
-      if (newlineIndex === -1) break;
-      const line = this.lineBuffer.slice(0, newlineIndex).trim();
-      this.lineBuffer = this.lineBuffer.slice(newlineIndex + 1);
-      if (!line) continue;
-      this.handleLine(line);
+    if (!this.alive || chunk.length === 0) return;
+    // A notification callback can synchronously trigger more stdout; finish the
+    // current chunk first so frames stay ordered and complete.
+    if (this.readingStdout) {
+      this.nestedStdout ??= [];
+      this.nestedStdout.push(chunk);
+      return;
     }
-    if (this.lineBuffer.length > MAX_STDOUT_LINE_BUFFER_BYTES) {
-      this.lineBuffer = "";
-      void this.kill();
+    this.readingStdout = true;
+    try {
+      this.readStdoutChunk(chunk);
+      if (this.nestedStdout) {
+        for (let i = 0; i < this.nestedStdout.length; i++) {
+          if (!this.alive) break;
+          this.readStdoutChunk(this.nestedStdout[i]);
+        }
+      }
+    } finally {
+      this.readingStdout = false;
+      this.nestedStdout = undefined;
+    }
+  }
+
+  private readStdoutChunk(chunk: string): void {
+    let start = 0;
+    while (start < chunk.length && this.alive) {
+      const newlineIndex = chunk.indexOf("\n", start);
+      if (newlineIndex === -1) {
+        const tail = chunk.slice(start);
+        if (this.stdoutBufferedBytes + tail.length > MAX_STDOUT_LINE_BUFFER_BYTES) {
+          this.stdoutParts.length = 0;
+          this.stdoutBufferedBytes = 0;
+          void this.kill();
+          return;
+        }
+        // Detach a short trailing slice from a large parent chunk so V8 does not pin
+        // multi-megabyte history exports in memory while preserving split surrogate pairs.
+        this.stdoutParts.push(
+          start > tail.length ? (JSON.parse(JSON.stringify(tail)) as string) : tail,
+        );
+        this.stdoutBufferedBytes += tail.length;
+        return;
+      }
+
+      const segmentLen = newlineIndex - start;
+      if (this.stdoutBufferedBytes + segmentLen > MAX_STDOUT_LINE_BUFFER_BYTES) {
+        this.stdoutParts.length = 0;
+        this.stdoutBufferedBytes = 0;
+        void this.kill();
+        return;
+      }
+
+      let line = chunk.slice(start, newlineIndex);
+      start = newlineIndex + 1;
+      if (this.stdoutParts.length > 0) {
+        this.stdoutParts.push(line);
+        line = this.stdoutParts.join("");
+        this.stdoutParts.length = 0;
+        this.stdoutBufferedBytes = 0;
+      }
+      line = line.trim();
+      if (!line) continue;
+      try {
+        this.handleLine(line);
+      } catch {
+        // A throwing callback must not discard later frames in the same chunk.
+      }
     }
   }
 

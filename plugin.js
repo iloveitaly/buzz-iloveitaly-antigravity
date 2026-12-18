@@ -112,7 +112,7 @@ function buildSessionPayload(base, systemPromptAppend) {
 function choosePermissionOption(options) {
 	return options.find((o) => o.kind === "allow_once" || o.optionId === "allow_once") ?? options.find((o) => o.kind === "allow_always" || o.optionId === "allow_always") ?? options.find((o) => typeof o.kind === "string" && o.kind.startsWith("allow"));
 }
-var AUTH_REQUIRED_GUIDANCE = "Authentication required — sign in with `agy` or `agy acp --login` in your terminal (or set `GEMINI_API_KEY`), then try again.";
+var AUTH_REQUIRED_GUIDANCE = "Authentication required — sign in with `agy` or `agy acp --login` in your terminal (or set `GEMINI_API_KEY`). Buzz offers to resume interrupted requests once Antigravity is signed back in.";
 function isAuthRequiredError(error) {
 	return error instanceof AcpRpcError && error.code === -32e3;
 }
@@ -148,7 +148,10 @@ function detectMise(host) {
 var AcpClient = class AcpClient {
 	proc;
 	readOnly;
-	lineBuffer = "";
+	stdoutParts = [];
+	stdoutBufferedBytes = 0;
+	readingStdout = false;
+	nestedStdout;
 	stderrBuffer = "";
 	nextId = 1;
 	alive = true;
@@ -403,6 +406,8 @@ var AcpClient = class AcpClient {
 	async kill() {
 		if (!this.alive) return;
 		this.alive = false;
+		this.stdoutParts.length = 0;
+		this.stdoutBufferedBytes = 0;
 		this.cancelledSessions.clear();
 		this.sessionConfigOptions.clear();
 		this.rejectAllPending(/* @__PURE__ */ new Error("ACP Bridge process terminated"));
@@ -457,18 +462,60 @@ var AcpClient = class AcpClient {
 		if (this.stderrBuffer.length > 4e3) this.stderrBuffer = this.stderrBuffer.slice(-4e3);
 	}
 	handleStdout(chunk) {
-		this.lineBuffer += chunk;
-		while (true) {
-			const newlineIndex = this.lineBuffer.indexOf("\n");
-			if (newlineIndex === -1) break;
-			const line = this.lineBuffer.slice(0, newlineIndex).trim();
-			this.lineBuffer = this.lineBuffer.slice(newlineIndex + 1);
-			if (!line) continue;
-			this.handleLine(line);
+		if (!this.alive || chunk.length === 0) return;
+		if (this.readingStdout) {
+			this.nestedStdout ??= [];
+			this.nestedStdout.push(chunk);
+			return;
 		}
-		if (this.lineBuffer.length > MAX_STDOUT_LINE_BUFFER_BYTES) {
-			this.lineBuffer = "";
-			this.kill();
+		this.readingStdout = true;
+		try {
+			this.readStdoutChunk(chunk);
+			if (this.nestedStdout) for (let i = 0; i < this.nestedStdout.length; i++) {
+				if (!this.alive) break;
+				this.readStdoutChunk(this.nestedStdout[i]);
+			}
+		} finally {
+			this.readingStdout = false;
+			this.nestedStdout = void 0;
+		}
+	}
+	readStdoutChunk(chunk) {
+		let start = 0;
+		while (start < chunk.length && this.alive) {
+			const newlineIndex = chunk.indexOf("\n", start);
+			if (newlineIndex === -1) {
+				const tail = chunk.slice(start);
+				if (this.stdoutBufferedBytes + tail.length > MAX_STDOUT_LINE_BUFFER_BYTES) {
+					this.stdoutParts.length = 0;
+					this.stdoutBufferedBytes = 0;
+					this.kill();
+					return;
+				}
+				this.stdoutParts.push(start > tail.length ? JSON.parse(JSON.stringify(tail)) : tail);
+				this.stdoutBufferedBytes += tail.length;
+				return;
+			}
+			const segmentLen = newlineIndex - start;
+			if (this.stdoutBufferedBytes + segmentLen > MAX_STDOUT_LINE_BUFFER_BYTES) {
+				this.stdoutParts.length = 0;
+				this.stdoutBufferedBytes = 0;
+				this.kill();
+				return;
+			}
+			let line = chunk.slice(start, newlineIndex);
+			start = newlineIndex + 1;
+			if (this.stdoutParts.length > 0) {
+				this.stdoutParts.push(line);
+				line = this.stdoutParts.join("");
+				this.stdoutParts.length = 0;
+				this.stdoutBufferedBytes = 0;
+			}
+			line = line.trim();
+			if (!line) continue;
+			try {
+				this.handleLine(line);
+			} catch {}
 		}
 	}
 	handleLine(line) {
@@ -1284,7 +1331,11 @@ function buildAgentModelsResponse(catalog, agent, providerDefaults) {
 function createAntigravityProvider(ctx) {
 	const listeners = /* @__PURE__ */ new Set();
 	const defaultListeners = /* @__PURE__ */ new Set();
+	const renewalListeners = /* @__PURE__ */ new Set();
 	const activeProbeClients = /* @__PURE__ */ new Set();
+	const FOCUS_RENEWAL_COOLDOWN_MS = 1500;
+	let detachFocusRenewalCheck;
+	let lastFocusCheckAt = 0;
 	let disposed = false;
 	let hasChecked = false;
 	let versionText = null;
@@ -1326,6 +1377,35 @@ function createAntigravityProvider(ctx) {
 	function setSnapshot(next) {
 		currentSnapshot = Object.freeze(next);
 		notify();
+	}
+	function notifyCredentialsRenewed() {
+		if (disposed || renewalListeners.size === 0) return;
+		for (const listener of Array.from(renewalListeners)) try {
+			listener();
+		} catch {}
+	}
+	function syncFocusRenewalListener() {
+		if (disposed || renewalListeners.size === 0) {
+			if (detachFocusRenewalCheck) {
+				detachFocusRenewalCheck();
+				detachFocusRenewalCheck = void 0;
+			}
+			return;
+		}
+		if (detachFocusRenewalCheck) return;
+		const win = globalThis.window;
+		if (typeof win?.addEventListener !== "function" || typeof win?.removeEventListener !== "function") return;
+		const onFocus = () => {
+			if (disposed || renewalListeners.size === 0 || inFlightProbe) return;
+			const now = Date.now();
+			if (now - lastFocusCheckAt < FOCUS_RENEWAL_COOLDOWN_MS) return;
+			lastFocusCheckAt = now;
+			check();
+		};
+		win.addEventListener("focus", onFocus);
+		detachFocusRenewalCheck = () => {
+			win.removeEventListener("focus", onFocus);
+		};
 	}
 	function cacheCatalog(catalog, source) {
 		if (catalog.models.length === 0) return;
@@ -1446,6 +1526,7 @@ function createAntigravityProvider(ctx) {
 			await probePromise;
 			if (disposed || seq !== checkSeq) return;
 			setSnapshot({ readiness: "ready" });
+			notifyCredentialsRenewed();
 		} catch (err) {
 			if (disposed || seq !== checkSeq) return;
 			if (isAuthenticationError(err)) {
@@ -1481,7 +1562,10 @@ function createAntigravityProvider(ctx) {
 			inFlightProbe = probePromise;
 			try {
 				const catalog = await probePromise;
-				if (!disposed && currentSnapshot.readiness === "checking") setSnapshot({ readiness: "ready" });
+				if (!disposed) {
+					if (currentSnapshot.readiness === "checking") setSnapshot({ readiness: "ready" });
+					notifyCredentialsRenewed();
+				}
 				if (catalog.models.length > 0) return buildAgentModelsResponse(catalog, agent, currentDefaults);
 			} catch {
 				lastDiscoveryFailureAt = Date.now();
@@ -1540,6 +1624,8 @@ function createAntigravityProvider(ctx) {
 		inFlightProbe = null;
 		listeners.clear();
 		defaultListeners.clear();
+		renewalListeners.clear();
+		syncFocusRenewalListener();
 		const clients = Array.from(activeProbeClients);
 		activeProbeClients.clear();
 		await Promise.all(clients.map((client) => client.kill()));
@@ -1555,6 +1641,15 @@ function createAntigravityProvider(ctx) {
 			defaultListeners.add(listener);
 			return () => {
 				defaultListeners.delete(listener);
+			};
+		},
+		credentialsRenewed: (listener) => {
+			if (disposed) return () => {};
+			renewalListeners.add(listener);
+			syncFocusRenewalListener();
+			return () => {
+				renewalListeners.delete(listener);
+				syncFocusRenewalListener();
 			};
 		},
 		dispose
@@ -2959,7 +3054,13 @@ async function executeStandaloneTurn(deps, turn) {
 		if (isAuthRequiredError(err)) {
 			bridgePool.recycle(delivery.agent.key);
 			errorMessage = AUTH_REQUIRED_GUIDANCE;
-		} else errorMessage = err instanceof Error ? err.message : String(err);
+			return {
+				ok: false,
+				error: errorMessage,
+				signedOut: true
+			};
+		}
+		errorMessage = err instanceof Error ? err.message : String(err);
 		return {
 			ok: false,
 			error: errorMessage
@@ -3145,7 +3246,12 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 				});
 				if (slot.active) return;
 			} catch (err) {
-				queued.resolveDone({
+				if (isAuthRequiredError(err)) queued.resolveDone({
+					ok: false,
+					error: AUTH_REQUIRED_GUIDANCE,
+					signedOut: true
+				});
+				else queued.resolveDone({
 					ok: false,
 					error: err instanceof Error ? err.message : String(err)
 				});
@@ -3630,7 +3736,8 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 							bridgePool.recycle(delivery.agent.key);
 							outcome = {
 								ok: false,
-								error: AUTH_REQUIRED_GUIDANCE
+								error: AUTH_REQUIRED_GUIDANCE,
+								signedOut: true
 							};
 						} else outcome = {
 							ok: false,
@@ -3673,7 +3780,14 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 						ok: true,
 						stopped: true
 					};
-					else outcome = {
+					else if (isAuthRequiredError(err)) {
+						bridgePool.recycle(delivery.agent.key);
+						outcome = {
+							ok: false,
+							error: AUTH_REQUIRED_GUIDANCE,
+							signedOut: true
+						};
+					} else outcome = {
 						ok: false,
 						error: err instanceof Error ? err.message : String(err)
 					};
@@ -7309,6 +7423,7 @@ function apply(ctx) {
 		supportsGuardedWake: true,
 		conversationAddsAttention: true,
 		resumes: true,
+		credentialsRenewed: providerRuntime.credentialsRenewed,
 		invocationRouting: true,
 		conversationFolders: true,
 		conversationSections: true,

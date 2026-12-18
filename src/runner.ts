@@ -61,6 +61,7 @@ export type TurnOutcome = Readonly<{
   ok: boolean;
   stopped?: boolean;
   error?: string;
+  signedOut?: boolean;
 }>;
 
 export type RuntimeConfigChange = Readonly<{
@@ -333,10 +334,18 @@ export function createHarnessRunner(
         });
         if (slot.active) return;
       } catch (err) {
-        queued.resolveDone({
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-        });
+        if (isAuthRequiredError(err)) {
+          queued.resolveDone({
+            ok: false,
+            error: AUTH_REQUIRED_GUIDANCE,
+            signedOut: true,
+          });
+        } else {
+          queued.resolveDone({
+            ok: false,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
       }
     }
     cleanupSlotIfEmpty(slot);
@@ -1007,7 +1016,11 @@ export function createHarnessRunner(
           } else if (promptError !== undefined) {
             if (isAuthRequiredError(promptError)) {
               void bridgePool.recycle(delivery.agent.key);
-              outcome = { ok: false, error: AUTH_REQUIRED_GUIDANCE };
+              outcome = {
+                ok: false,
+                error: AUTH_REQUIRED_GUIDANCE,
+                signedOut: true,
+              };
             } else {
               outcome = {
                 ok: false,
@@ -1069,6 +1082,13 @@ export function createHarnessRunner(
           activeTurn.phase = "closing";
           if (stopped) {
             outcome = { ok: true, stopped: true };
+          } else if (isAuthRequiredError(err)) {
+            void bridgePool.recycle(delivery.agent.key);
+            outcome = {
+              ok: false,
+              error: AUTH_REQUIRED_GUIDANCE,
+              signedOut: true,
+            };
           } else {
             outcome = {
               ok: false,

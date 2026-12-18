@@ -1,5 +1,6 @@
 import type {
   Agent,
+  AgentKey,
   AgentProvider,
   AgentProviderSnapshot,
   Context,
@@ -210,6 +211,9 @@ export type AntigravityProviderRuntime = Readonly<{
   getDefaults(): AntigravityProviderDefaults;
   saveDefaults(next: AntigravityProviderDefaults): Promise<void>;
   subscribeDefaults(listener: () => void): () => void;
+  credentialsRenewed(
+    listener: (covers?: (agent: AgentKey) => boolean) => void,
+  ): () => void;
   dispose(): Promise<void>;
 }>;
 
@@ -410,7 +414,11 @@ function buildAgentModelsResponse(
 export function createAntigravityProvider(ctx: Context): AntigravityProviderRuntime {
   const listeners = new Set<() => void>();
   const defaultListeners = new Set<() => void>();
+  const renewalListeners = new Set<(covers?: (agent: AgentKey) => boolean) => void>();
   const activeProbeClients = new Set<AcpClient>();
+  const FOCUS_RENEWAL_COOLDOWN_MS = 1_500;
+  let detachFocusRenewalCheck: (() => void) | undefined;
+  let lastFocusCheckAt = 0;
   let disposed = false;
   let hasChecked = false;
   let versionText: string | null = null;
@@ -472,6 +480,53 @@ export function createAntigravityProvider(ctx: Context): AntigravityProviderRunt
   function setSnapshot(next: AgentProviderSnapshot): void {
     currentSnapshot = Object.freeze(next);
     notify();
+  }
+
+  function notifyCredentialsRenewed(): void {
+    if (disposed || renewalListeners.size === 0) return;
+    for (const listener of Array.from(renewalListeners)) {
+      try {
+        listener();
+      } catch {
+        // Keep notifying remaining listeners even if one throws.
+      }
+    }
+  }
+
+  function syncFocusRenewalListener(): void {
+    if (disposed || renewalListeners.size === 0) {
+      if (detachFocusRenewalCheck) {
+        detachFocusRenewalCheck();
+        detachFocusRenewalCheck = undefined;
+      }
+      return;
+    }
+    if (detachFocusRenewalCheck) return;
+    const win = (
+      globalThis as {
+        window?: {
+          addEventListener?: (type: string, fn: () => void) => void;
+          removeEventListener?: (type: string, fn: () => void) => void;
+        };
+      }
+    ).window;
+    if (
+      typeof win?.addEventListener !== "function" ||
+      typeof win?.removeEventListener !== "function"
+    ) {
+      return;
+    }
+    const onFocus = () => {
+      if (disposed || renewalListeners.size === 0 || inFlightProbe) return;
+      const now = Date.now();
+      if (now - lastFocusCheckAt < FOCUS_RENEWAL_COOLDOWN_MS) return;
+      lastFocusCheckAt = now;
+      void check();
+    };
+    win.addEventListener("focus", onFocus);
+    detachFocusRenewalCheck = () => {
+      win.removeEventListener!("focus", onFocus);
+    };
   }
 
   function cacheCatalog(catalog: DiscoveredModelCatalog, source: "acp" | "tsv"): void {
@@ -636,6 +691,7 @@ export function createAntigravityProvider(ctx: Context): AntigravityProviderRunt
       await probePromise;
       if (disposed || seq !== checkSeq) return;
       setSnapshot({ readiness: "ready" });
+      notifyCredentialsRenewed();
     } catch (err) {
       if (disposed || seq !== checkSeq) return;
       if (isAuthenticationError(err)) {
@@ -693,8 +749,11 @@ export function createAntigravityProvider(ctx: Context): AntigravityProviderRunt
       inFlightProbe = probePromise;
       try {
         const catalog = await probePromise;
-        if (!disposed && currentSnapshot.readiness === "checking") {
-          setSnapshot({ readiness: "ready" });
+        if (!disposed) {
+          if (currentSnapshot.readiness === "checking") {
+            setSnapshot({ readiness: "ready" });
+          }
+          notifyCredentialsRenewed();
         }
         if (catalog.models.length > 0) {
           return buildAgentModelsResponse(catalog, agent, currentDefaults);
@@ -770,6 +829,8 @@ export function createAntigravityProvider(ctx: Context): AntigravityProviderRunt
     inFlightProbe = null;
     listeners.clear();
     defaultListeners.clear();
+    renewalListeners.clear();
+    syncFocusRenewalListener();
     const clients = Array.from(activeProbeClients);
     activeProbeClients.clear();
     await Promise.all(clients.map((client) => client.kill()));
@@ -786,6 +847,15 @@ export function createAntigravityProvider(ctx: Context): AntigravityProviderRunt
       defaultListeners.add(listener);
       return () => {
         defaultListeners.delete(listener);
+      };
+    },
+    credentialsRenewed: (listener) => {
+      if (disposed) return () => {};
+      renewalListeners.add(listener);
+      syncFocusRenewalListener();
+      return () => {
+        renewalListeners.delete(listener);
+        syncFocusRenewalListener();
       };
     },
     dispose,

@@ -1,5 +1,5 @@
 // Vendored type-only @buzz/author contract extracted from block/buzz-app
-// (corresponding to Buzz Desktop 1.0.18).
+// (corresponding to Buzz Desktop 1.0.21).
 // Runtime capabilities come from the injected Cordis `ctx`; never import
 // `@buzz/author` or `react` at runtime.
 
@@ -47,6 +47,16 @@ declare module "@buzz/author" {
     agentPromptSections?: readonly string[];
     commands?: readonly HostCommand[];
     networkOrigins?: readonly string[];
+    secrets?: readonly Readonly<{
+      id: string;
+      label: string;
+      origins: readonly string[];
+      header: string;
+      scheme: string;
+      methods?: readonly ("GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE")[];
+      pathPrefixes?: readonly string[];
+      requestHeaders?: readonly string[];
+    }>[];
     federatedIdentity?: Readonly<{
       authority: string;
       operations: readonly Readonly<{
@@ -62,6 +72,7 @@ declare module "@buzz/author" {
     publicPages?: boolean;
     webhookGateway?: boolean;
     deviceSettingWrites?: boolean;
+    agentInstructionReads?: boolean;
   }>;
 
   export type PluginManifest = Readonly<{
@@ -95,12 +106,32 @@ declare module "@buzz/author" {
   // Host Service (src/features/host/service.ts)
   // ---------------------------------------------------------------------------
 
+  export type SecretStatus = "saved" | "missing" | "unreadable";
+
+  export type HostSecretEntryResult =
+    | Readonly<{ outcome: "saved" | "cancelled" }>
+    | Readonly<{ outcome: "error"; error: Error }>;
+
+  export type HostSecretEntryButtonOptions = Readonly<{
+    label: string;
+    disabled?: boolean;
+    onResult(result: HostSecretEntryResult): void;
+  }>;
+
+  export type HostSecrets = Readonly<{
+    status(slot: string): Promise<SecretStatus>;
+    openSettings(slot: string): Promise<void>;
+    entryButton(slot: string, options: HostSecretEntryButtonOptions): ReactElement;
+    clear(slot: string): Promise<void>;
+  }>;
+
   export type HostRequest = Readonly<{
     url: string;
     method?: "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE";
     headers?: Readonly<Record<string, string>>;
     body?: string;
     timeoutMs?: number;
+    secretSlot?: string;
   }>;
 
   export type HostResponse = Readonly<{
@@ -200,6 +231,7 @@ declare module "@buzz/author" {
     ) => Promise<string>;
     platform?: () => Promise<HostPlatform>;
     request(input: HostRequest): Promise<HostResponse>;
+    secrets?: HostSecrets;
     writeClipboardText?: (text: string) => Promise<void>;
   }
 
@@ -794,6 +826,13 @@ declare module "@buzz/author" {
     relay: string;
     name: string;
     owner: string;
+    isRoutedSubthread?(channel: string, root: string): boolean;
+    /** @deprecated Use `isRoutedSubthread`; kept for plugins written against older hosts. */
+    isTaskThread?(channel: string, root: string): boolean;
+    quietOwnerMentions?(
+      channel: string,
+      root?: string,
+    ): Readonly<{ hint?: string }> | undefined;
     publish(
       event: Readonly<{
         kind: number;
@@ -859,7 +898,11 @@ declare module "@buzz/author" {
 
   export type TurnPick = Readonly<{ model?: string; effort?: string }>;
 
-  export type TurnResult = Readonly<{ ok: boolean; error?: string }>;
+  export type TurnResult = Readonly<{
+    ok: boolean;
+    error?: string;
+    signedOut?: boolean;
+  }>;
 
   export type Delivery<Config = unknown> = Readonly<{
     trigger: Trigger;
@@ -1090,6 +1133,9 @@ declare module "@buzz/author" {
     ): Promise<Uint8Array>;
     timeoutMs?: number;
     resumes?: boolean;
+    credentialsRenewed?(
+      listener: (covers?: (agent: AgentKey) => boolean) => void,
+    ): () => void;
   };
 
   export type AgentSaveButtonProps = Readonly<{
@@ -1107,6 +1153,37 @@ declare module "@buzz/author" {
     resumedAutomatically?: boolean;
     error?: string;
   }>;
+
+  export type AgentInstructionBlock = Readonly<
+    { text: string; section: string } & (
+      | { kind: "canvas"; writer: "owner" | "agent" }
+      | { kind: "agent" }
+      | { kind: "team"; teams: readonly Readonly<{ id: string; name: string }>[] }
+      | { kind: "memory" }
+      | { kind: "plugin" | "conversation"; plugin: Readonly<{ id: string; name: string }> }
+    )
+  >;
+
+  export type AgentInstructionSection = Readonly<{ id: string; title: string }>;
+
+  export type AgentInstructionBlocks =
+    | Readonly<{ place: "elsewhere" }>
+    | Readonly<{
+        place: "here";
+        blocks: readonly AgentInstructionBlock[];
+        solo: boolean;
+        canvasKnown: boolean;
+        memory: string | null | undefined;
+        base: Readonly<{
+          owner: readonly (AgentInstructionSection & { off: boolean })[];
+          plugin?: Readonly<{
+            id: string;
+            name: string;
+            sections: readonly AgentInstructionSection[];
+          }>;
+          text: string;
+        }>;
+      }>;
 
   export type Agents = {
     register<Config>(type: AgentType<Config>): void;
@@ -1128,6 +1205,15 @@ declare module "@buzz/author" {
     snapshot(): AgentsSnapshot;
     subscribe(listener: () => void): () => void;
     subscribeSteps(agent: AgentKey, listener: () => void): () => void;
+    isWorking?(): boolean;
+    subscribeWorking?(listener: () => void): () => void;
+    interruptedBySignIn?(agent: Agent): boolean;
+    readonly instructionReads?: true;
+    instructionBlocks?(
+      pubkey: string,
+      place: Readonly<{ channelId: string; root?: string }>,
+    ): Promise<AgentInstructionBlocks | undefined>;
+    subscribeInstructions?(listener: () => void): () => void;
     find(pubkey: string): Agent | undefined;
     handle(agent: AgentKey): AgentHandle | undefined;
     conversationFolder?(agent: AgentKey, place: SessionPlace): string | undefined;
@@ -1231,6 +1317,7 @@ declare module "@buzz/author" {
     id: string;
     title: string;
     order?: number;
+    placement?: "send" | undefined;
     component: ComponentType<ComposerToolProps>;
   }>;
 
@@ -1261,6 +1348,7 @@ declare module "@buzz/author" {
   }>;
 
   export type Conversation = Readonly<{
+    readonly sendTools?: true;
     registerCompletion(provider: ComposerCompletion): void;
     registerTool?(tool: ComposerTool): void;
     registerDetailsPolicy?(policy: DetailsPolicy): void;

@@ -736,4 +736,92 @@ describe("Provider readiness & dynamic model/thinking discovery via apply(ctx)",
       await harness.dispose();
     }
   });
+
+  it("notifies AgentType.credentialsRenewed on successful check/focus after -32000 sign-out and detaches window focus listener on unsubscribe", async () => {
+    const plugin = await loadPlugin();
+    const { FakeRpcError } = await import("./helpers/fake-acp-peer.ts");
+    let signedIn = false;
+
+    const focusListeners = new Set<() => void>();
+    const prevWindow = (globalThis as Record<string, unknown>).window;
+    (globalThis as Record<string, unknown>).window = {
+      addEventListener: (type: string, fn: () => void) => {
+        if (type === "focus") focusListeners.add(fn);
+      },
+      removeEventListener: (type: string, fn: () => void) => {
+        if (type === "focus") focusListeners.delete(fn);
+      },
+    };
+
+    const harness = createFakeBuzzContext({
+      commands: { "agy-version": "1.6.0\n" },
+      onSpawn: () => ({
+        handlers: {
+          "session/new": () => {
+            if (!signedIn) {
+              throw new FakeRpcError(-32000, "Authentication required");
+            }
+            return {
+              sessionId: "renewed-probe-1",
+              configOptions: [
+                {
+                  id: "model",
+                  category: "model",
+                  currentValue: "gemini-4-neon",
+                  options: [{ value: "gemini-4-neon", name: "Gemini 4 Neon" }],
+                },
+              ],
+            };
+          },
+        },
+      }),
+    });
+
+    try {
+      await plugin.apply(harness.ctx);
+      const agentType = harness.getRegisteredType<AntigravityConfig>("antigravity");
+      assert.equal(typeof agentType.credentialsRenewed, "function");
+      assert.equal(
+        focusListeners.size,
+        0,
+        "must not attach window focus listener while no signed-out turns wait",
+      );
+
+      let renewals = 0;
+      const off = agentType.credentialsRenewed!(() => {
+        renewals += 1;
+      });
+      assert.equal(
+        focusListeners.size,
+        1,
+        "subscribing credentialsRenewed must attach window focus listener",
+      );
+
+      // Still signed out when window regains focus -> check runs, readiness is attention, no renewal fired
+      for (const fn of Array.from(focusListeners)) fn();
+      await new Promise((r) => setTimeout(r, 25));
+      assert.equal(agentType.provider!.snapshot().readiness, "attention");
+      assert.equal(renewals, 0);
+
+      // User completes `agy acp --login` and clicks Recheck (or focuses after cooldown)
+      signedIn = true;
+      await agentType.provider!.check();
+      assert.equal(agentType.provider!.snapshot().readiness, "ready");
+      assert.equal(renewals, 1, "successful ACP check must notify credentialsRenewed");
+
+      off();
+      assert.equal(
+        focusListeners.size,
+        0,
+        "unsubscribing credentialsRenewed must remove window focus listener",
+      );
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as Record<string, unknown>).window;
+      } else {
+        (globalThis as Record<string, unknown>).window = prevWindow;
+      }
+      await harness.dispose();
+    }
+  });
 });

@@ -108,6 +108,7 @@ export function apply(ctx: Context): void {
     supportsGuardedWake: true,
     conversationAddsAttention: true,
     resumes: true,
+    credentialsRenewed: providerRuntime.credentialsRenewed,
     invocationRouting: true,
     conversationFolders: true,
     conversationSections: true,

@@ -2104,8 +2104,13 @@ describe("Persistent Conversation Bindings, Resume & Mid-Turn Steering", () => {
         content: "Expired token turn",
       });
       await agentType.run!(d2.delivery);
-      const res2 = (await d2.workingPromises[0]) as { ok: boolean; error?: string };
+      const res2 = (await d2.workingPromises[0]) as {
+        ok: boolean;
+        error?: string;
+        signedOut?: boolean;
+      };
       assert.equal(res2.ok, false);
+      assert.equal(res2.signedOut, true, "failed -32000 turn must mark workingUntil signedOut: true");
       assert.match(res2.error ?? "", /Authentication required/i);
       assert.match(res2.error ?? "", /agy acp --login/);
 
@@ -2210,6 +2215,76 @@ describe("Persistent Conversation Bindings, Resume & Mid-Turn Steering", () => {
         "fake-session-1",
         "final-send cancel must still commit the conversation binding",
       );
+    } finally {
+      await harness.dispose();
+    }
+  });
+
+  it("reads fragmented multi-chunk ACP stdout lines in order, preserves split surrogate pairs, ignores malformed lines, and handles reentrant stdout writes", async () => {
+    const { AcpClient } = await import("../src/acp-bridge.ts");
+    const harness = createFakeBuzzContext({ homeDir: "/Users/alice" });
+
+    try {
+      const client = await AcpClient.spawn(harness.ctx.host, {
+        sandbox: true,
+        cwd: "/Users/alice/work",
+      });
+      await client.initialize();
+      const session = await client.sessionNew({
+        cwd: "/Users/alice/work",
+        mcpServers: [],
+      });
+
+      const sendStdout = harness.spawns[0].options.onStdout!;
+      const delivered: string[] = [];
+      const mkUpdateLine = (text: string) =>
+        JSON.stringify({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: session.sessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text },
+            },
+          },
+        });
+
+      const lastLine = mkUpdateLine("last🍋");
+      const lastSplit = lastLine.indexOf("🍋") + 1; // split right inside the surrogate pair
+
+      const unsub = client.subscribeSession(session.sessionId, (update) => {
+        const content = update.content as { text?: string } | undefined;
+        const text = content?.text ?? "";
+        delivered.push(text);
+        if (text === "next") {
+          // Reentrant stdout arrival + callback error must not drop subsequent frames
+          sendStdout(`${lastLine.slice(lastSplit)}\n`);
+          throw new Error("listener boom");
+        }
+        if (text === "last🍋") {
+          sendStdout(`${mkUpdateLine("nested")}\n`);
+        }
+      });
+
+      const bigText = `${"a".repeat(64_000)}🍋\nend`;
+      const bigLine = mkUpdateLine(bigText);
+      const bigSplit = bigLine.indexOf("🍋") + 1;
+      for (let i = 0; i < bigSplit; i += 211) {
+        sendStdout(bigLine.slice(i, Math.min(i + 211, bigSplit)));
+      }
+      sendStdout(`${bigLine.slice(bigSplit)}\r`);
+      sendStdout("");
+      assert.deepEqual(delivered, []);
+
+      sendStdout("\n  \ninvalid");
+      sendStdout(
+        ` json\nnull\n${mkUpdateLine("next")}\n${mkUpdateLine("middle")}\n${lastLine.slice(0, lastSplit)}`,
+      );
+
+      assert.deepEqual(delivered, [bigText, "next", "middle", "last🍋", "nested"]);
+      unsub();
+      await client.kill();
     } finally {
       await harness.dispose();
     }

@@ -384,9 +384,9 @@ export async function executeStandaloneTurn(
     if (isAuthRequiredError(err)) {
       void bridgePool.recycle(delivery.agent.key);
       errorMessage = AUTH_REQUIRED_GUIDANCE;
-    } else {
-      errorMessage = err instanceof Error ? err.message : String(err);
+      return { ok: false, error: errorMessage, signedOut: true };
     }
+    errorMessage = err instanceof Error ? err.message : String(err);
     return { ok: false, error: errorMessage };
   } finally {
     if (cancelGraceTimer) {
