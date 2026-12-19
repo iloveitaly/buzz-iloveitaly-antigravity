@@ -14,3 +14,7 @@
   pnpm test
   ```
 - `plugin.js` is the built single-file unminified ES module bundle (built via `pnpm run build` / `pnpm test`). Keep `manifest.json` compliant with Buzz API v1 (no unknown keys such as `version`) and verify with `pnpm run test:contract`.
+
+## Git Workflow
+
+- Always stage, commit (using conventional commit messages), and push your changes after completing and verifying work—including any rebuilt `plugin.js` and `PRODUCT.md` updates. If no git remote is configured, commit locally and report that `git push` requires a remote.
