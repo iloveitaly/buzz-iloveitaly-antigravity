@@ -1655,6 +1655,318 @@ function createAntigravityProvider(ctx) {
 		dispose
 	};
 }
+// src/queue-toggle.tsx
+var QUEUE_TOGGLE_SHORTCUT_ID = "toggle-queue-next";
+var QUEUE_TOGGLE_TOOL_ID = "antigravity-queue-next";
+function threadKeyFor(channelId, threadRootId) {
+	return `${channelId}\u0000${threadRootId}`;
+}
+function createQueueToggleStore() {
+	const armed = /* @__PURE__ */ new Map();
+	const listeners = /* @__PURE__ */ new Set();
+	function notify() {
+		for (const listener of Array.from(listeners)) try {
+			listener();
+		} catch {}
+	}
+	function isArmed(channelId, threadRootId) {
+		if (!channelId || !threadRootId) return false;
+		return armed.has(threadKeyFor(channelId, threadRootId));
+	}
+	function arm(channelId, threadRootId) {
+		if (!channelId || !threadRootId) return;
+		const key = threadKeyFor(channelId, threadRootId);
+		if (armed.has(key)) return;
+		armed.set(key, {
+			channelId,
+			threadRootId
+		});
+		notify();
+	}
+	function disarm(channelId, threadRootId) {
+		if (!channelId || !threadRootId) return;
+		if (armed.delete(threadKeyFor(channelId, threadRootId))) notify();
+	}
+	function toggle(channelId, threadRootId) {
+		if (!channelId || !threadRootId) return false;
+		const key = threadKeyFor(channelId, threadRootId);
+		if (armed.delete(key)) {
+			notify();
+			return false;
+		}
+		armed.set(key, {
+			channelId,
+			threadRootId
+		});
+		notify();
+		return true;
+	}
+	function consume(channelId, threadRootId) {
+		if (!channelId || !threadRootId) return false;
+		const key = threadKeyFor(channelId, threadRootId);
+		if (!armed.delete(key)) return false;
+		notify();
+		return true;
+	}
+	function pruneInactive(isWorking) {
+		let changed = false;
+		for (const [key, entry] of Array.from(armed.entries())) if (!isWorking(entry.channelId, entry.threadRootId)) {
+			armed.delete(key);
+			changed = true;
+		}
+		if (changed) notify();
+	}
+	function subscribe(listener) {
+		listeners.add(listener);
+		return () => {
+			listeners.delete(listener);
+		};
+	}
+	function clear() {
+		if (armed.size === 0) return;
+		armed.clear();
+		notify();
+	}
+	return {
+		isArmed,
+		arm,
+		disarm,
+		toggle,
+		consume,
+		pruneInactive,
+		subscribe,
+		clear
+	};
+}
+function readPluginUi$1(ctx) {
+	try {
+		const candidate = ctx.reflect?.get?.("ui");
+		if (candidate && typeof candidate === "object") return candidate;
+	} catch {}
+}
+function readShortcuts(ctx) {
+	if (typeof ctx.shortcuts?.register === "function") return ctx.shortcuts;
+	try {
+		const candidate = ctx.reflect?.get?.("shortcuts");
+		if (candidate && typeof candidate === "object" && typeof candidate.register === "function") return candidate;
+	} catch {}
+}
+function composerContainerOf(el) {
+	if (!el || typeof el.closest !== "function") return null;
+	return el.closest("form[data-message-composer]") ?? el.closest("form") ?? null;
+}
+function paneContainerOf(el) {
+	if (!el || typeof el.closest !== "function") return null;
+	return el.closest("[data-panel-workspace]") ?? el.closest("[data-main-workspace]") ?? null;
+}
+function extractAddressedPubkeys(props) {
+	const list = props.audience?.recipients ?? props.recipients;
+	if (!list || list.length === 0) return void 0;
+	const pubkeys = [];
+	for (const recipient of list) if (recipient?.pubkey) pubkeys.push(recipient.pubkey);
+	return pubkeys.length > 0 ? pubkeys : void 0;
+}
+function registerQueueToggle(ctx, deps) {
+	const React = ctx.react;
+	const { store, hasWorkingAgentInThread, subscribeWorkState } = deps;
+	const mountedComposers = /* @__PURE__ */ new Set();
+	const unsubscribeWork = subscribeWorkState(() => {
+		store.pruneInactive((channelId, threadRootId) => hasWorkingAgentInThread(channelId, threadRootId));
+	});
+	function resolveFocusedThreadComposer() {
+		if (mountedComposers.size === 0) return void 0;
+		const activeEl = globalThis.document?.activeElement ?? null;
+		if (!activeEl) return void 0;
+		const activeForm = composerContainerOf(activeEl);
+		if (activeForm) {
+			for (const entry of mountedComposers) {
+				if (!entry.isWorking()) continue;
+				const entryForm = composerContainerOf(entry.getElement());
+				if (entryForm && entryForm === activeForm) return entry;
+			}
+			return;
+		}
+		if (!(typeof activeEl.closest === "function" && Boolean(activeEl.closest("[data-message-composer][data-thread]") ?? activeEl.closest("[data-composer-surface][data-thread]")))) return void 0;
+		const activePane = paneContainerOf(activeEl);
+		const candidates = [];
+		for (const entry of mountedComposers) {
+			if (!entry.isWorking()) continue;
+			if (activePane) {
+				const entryPane = paneContainerOf(entry.getElement());
+				if (entryPane && entryPane !== activePane) continue;
+			}
+			candidates.push(entry);
+		}
+		return candidates.length === 1 ? candidates[0] : void 0;
+	}
+	function QueueIcon() {
+		return /* @__PURE__ */ React.createElement("svg", {
+			width: 12,
+			height: 12,
+			viewBox: "0 0 16 16",
+			fill: "none",
+			stroke: "currentColor",
+			strokeWidth: "1.6",
+			strokeLinecap: "round",
+			strokeLinejoin: "round",
+			"aria-hidden": true,
+			style: { flexShrink: 0 }
+		}, /* @__PURE__ */ React.createElement("circle", {
+			cx: "8",
+			cy: "8",
+			r: "6"
+		}), /* @__PURE__ */ React.createElement("path", { d: "M8 4.8V8l2.2 1.4" }));
+	}
+	function QueueNextPill(props) {
+		const channelId = props.channelId?.trim() || "";
+		const threadRootId = props.threadRootId?.trim() || "";
+		const isThread = channelId.length > 0 && threadRootId.length > 0;
+		const addressedPubkeys = extractAddressedPubkeys(props);
+		const anchorRef = React.useRef(null);
+		const [, setTick] = React.useState(0);
+		const isWorkingNow = () => isThread && !props.disabled && hasWorkingAgentInThread(channelId, threadRootId, addressedPubkeys);
+		const entryRef = React.useRef(null);
+		if (!entryRef.current) entryRef.current = {
+			channelId,
+			threadRootId,
+			getElement: () => anchorRef.current,
+			isWorking: isWorkingNow
+		};
+		else {
+			entryRef.current.channelId = channelId;
+			entryRef.current.threadRootId = threadRootId;
+			entryRef.current.isWorking = isWorkingNow;
+		}
+		React.useEffect(() => {
+			const bump = () => setTick((n) => n + 1);
+			const unsubStore = store.subscribe(bump);
+			const unsubWork = subscribeWorkState(bump);
+			const entry = entryRef.current;
+			if (isThread && entry) mountedComposers.add(entry);
+			return () => {
+				if (entry) mountedComposers.delete(entry);
+				unsubStore();
+				unsubWork();
+			};
+		}, [
+			isThread,
+			channelId,
+			threadRootId
+		]);
+		if (!isThread || props.disabled) return null;
+		if (!hasWorkingAgentInThread(channelId, threadRootId, addressedPubkeys)) return null;
+		if (!store.isArmed(channelId, threadRootId)) return /* @__PURE__ */ React.createElement("span", {
+			ref: (node) => {
+				anchorRef.current = node ?? null;
+			},
+			"aria-hidden": true,
+			"data-antigravity-queue-anchor": "",
+			style: { display: "none" }
+		});
+		const ui = readPluginUi$1(ctx);
+		const pillContent = /* @__PURE__ */ React.createElement("span", { style: {
+			display: "inline-flex",
+			alignItems: "center",
+			gap: "4px"
+		} }, /* @__PURE__ */ React.createElement(QueueIcon, null), /* @__PURE__ */ React.createElement("span", null, "Queue"), /* @__PURE__ */ React.createElement("span", {
+			"aria-hidden": true,
+			style: {
+				opacity: .72,
+				fontSize: "11px"
+			}
+		}, "×"));
+		const handleCancelQueue = () => {
+			store.disarm(channelId, threadRootId);
+			props.focus?.();
+		};
+		if (typeof ui?.Badge === "function") {
+			const Badge = ui.Badge;
+			return /* @__PURE__ */ React.createElement("button", {
+				ref: (node) => {
+					anchorRef.current = node ?? null;
+				},
+				type: "button",
+				"aria-pressed": true,
+				"aria-label": "Queue next message enabled. Click or press Ctrl+Q to steer instead.",
+				title: "Next message will queue behind the active turn (Ctrl+Q or click to steer instead)",
+				"data-antigravity-queue-pill": "armed",
+				onClick: handleCancelQueue,
+				style: {
+					display: "inline-flex",
+					alignItems: "center",
+					padding: 0,
+					border: "none",
+					background: "transparent",
+					cursor: "pointer",
+					font: "inherit",
+					lineHeight: 1
+				}
+			}, /* @__PURE__ */ React.createElement(Badge, { tone: "warning" }, pillContent));
+		}
+		return /* @__PURE__ */ React.createElement("button", {
+			ref: (node) => {
+				anchorRef.current = node ?? null;
+			},
+			type: "button",
+			"aria-pressed": true,
+			"aria-label": "Queue next message enabled. Click or press Ctrl+Q to steer instead.",
+			title: "Next message will queue behind the active turn (Ctrl+Q or click to steer instead)",
+			"data-antigravity-queue-pill": "armed",
+			onClick: handleCancelQueue,
+			style: {
+				display: "inline-flex",
+				alignItems: "center",
+				gap: "4px",
+				padding: "2px 8px",
+				borderRadius: "var(--radius-capsule, 999px)",
+				border: "1px solid var(--border-standard, rgba(255, 255, 255, 0.18))",
+				background: "var(--affordance-subtle, rgba(255, 255, 255, 0.1))",
+				color: "var(--text-standard, inherit)",
+				font: "inherit",
+				fontSize: "12px",
+				fontWeight: 500,
+				lineHeight: 1.4,
+				cursor: "pointer",
+				whiteSpace: "nowrap"
+			}
+		}, pillContent);
+	}
+	if (typeof ctx.conversation?.registerTool === "function") ctx.conversation.registerTool({
+		id: QUEUE_TOGGLE_TOOL_ID,
+		title: "Queue next message",
+		order: 50,
+		...ctx.conversation.sendTools === true ? { placement: "send" } : {},
+		component: QueueNextPill
+	});
+	const shortcuts = readShortcuts(ctx);
+	if (shortcuts) shortcuts.register({
+		id: QUEUE_TOGGLE_SHORTCUT_ID,
+		title: "Toggle queue next message (Antigravity)",
+		binding: [{
+			key: "q",
+			ctrl: true
+		}, {
+			key: "q",
+			alt: true,
+			shift: true
+		}],
+		allowInEditable: true,
+		when: () => resolveFocusedThreadComposer() !== void 0,
+		run: () => {
+			const focused = resolveFocusedThreadComposer();
+			if (!focused) return;
+			store.toggle(focused.channelId, focused.threadRootId);
+		}
+	});
+	return {
+		store,
+		dispose() {
+			unsubscribeWork();
+			mountedComposers.clear();
+			store.clear();
+		}
+	};
+}
 // src/activity.ts
 var MAX_TARGET_LENGTH = 60;
 function truncateTarget(text) {
@@ -3107,6 +3419,15 @@ async function executeStandaloneTurn(deps, turn) {
 	}
 }
 // src/runner.ts
+function extractThreadRootFromEvent(event) {
+	let positional;
+	for (const tag of event.tags) {
+		if (tag[0] !== "e" || !tag[1]) continue;
+		if (tag[3] === "root") return tag[1];
+		if (!positional && tag[3] !== "mention") positional = tag[1];
+	}
+	return positional;
+}
 function extractTriggeringEventIds(delivery) {
 	if (delivery.trigger.type === "mention") return [delivery.trigger.event.id];
 	if ("id" in delivery.trigger && typeof delivery.trigger.id === "string") return [delivery.trigger.id];
@@ -3122,14 +3443,39 @@ function formatTurnConfigSummary(config, model, effort) {
 	if (!config.includeDefaultCustomizations) summary.push("customizations: workspace-only");
 	return summary;
 }
-function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), transcriptStore, bindings = createConversationBindingStore(ctx.agents.storage), getProviderDefaults, usageStore) {
+function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), transcriptStore, bindings = createConversationBindingStore(ctx.agents.storage), getProviderDefaults, usageStore, consumeQueuedNext) {
 	const kit = ctx.agents.harness;
 	const activeTurns = /* @__PURE__ */ new Set();
 	const slots = /* @__PURE__ */ new Map();
+	const workStateListeners = /* @__PURE__ */ new Set();
 	const bindingGenerations = /* @__PURE__ */ new Map();
 	const agentRetireGenerations = /* @__PURE__ */ new Map();
 	const runtimeConfigGenerations = /* @__PURE__ */ new Map();
 	let disposed = false;
+	function notifyWorkState() {
+		for (const listener of Array.from(workStateListeners)) try {
+			listener();
+		} catch {}
+	}
+	function hasWorkingAgentInThread(channelId, threadRootId, addressedPubkeys) {
+		if (!channelId || !threadRootId) return false;
+		const addressed = addressedPubkeys && addressedPubkeys.length > 0 ? new Set(addressedPubkeys) : void 0;
+		for (const slot of slots.values()) {
+			const active = slot.active;
+			if (!active || active.phase === "closing") continue;
+			if (active.channelId !== channelId) continue;
+			if (active.threadRootId !== void 0 && active.threadRootId !== threadRootId) continue;
+			if (addressed && !addressed.has(active.agentPubkey)) continue;
+			return true;
+		}
+		return false;
+	}
+	function subscribeWorkState(listener) {
+		workStateListeners.add(listener);
+		return () => {
+			workStateListeners.delete(listener);
+		};
+	}
 	function currentBindingGeneration(slotKey) {
 		return bindingGenerations.get(slotKey) ?? 0;
 	}
@@ -3278,7 +3624,10 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 		const turnAgentRetireGeneration = currentAgentRetireGeneration(delivery.agent.key);
 		const activeTurn = {
 			agentKey: delivery.agent.key,
+			agentPubkey: delivery.agent.pubkey,
 			conversationKey: conversation.key,
+			channelId: conversation.channel,
+			...conversation.root ? { threadRootId: conversation.root } : {},
 			cwd,
 			sandbox: config.sandbox,
 			includeDefaultCustomizations: config.includeDefaultCustomizations,
@@ -3298,6 +3647,7 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 			}
 		};
 		slot.active = activeTurn;
+		notifyWorkState();
 		if (alreadyAcknowledged) delivery.step?.("Starting");
 		bindings.markActive(delivery.agent.key, conversation.key, {
 			channelId: conversation.channel,
@@ -3377,6 +3727,7 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 			bindings.markInactive(delivery.agent.key, conversation.key);
 			if (slot.active === activeTurn) slot.active = void 0;
 			sessionControlsRuntime.notify();
+			notifyWorkState();
 			activeTurn.resolveReadyForSteer();
 			activeTurn.resolveFinished();
 			if (!externalResolveDone) drainQueue(slot);
@@ -3808,6 +4159,7 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 					await closeResources();
 					if (slot.active === activeTurn) slot.active = void 0;
 					sessionControlsRuntime.notify();
+					notifyWorkState();
 					activeTurn.resolveReadyForSteer();
 					activeTurn.resolveFinished();
 					for (const resolve of doneResolvers) resolve(outcome);
@@ -3850,6 +4202,9 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 		const configModel = launchModelForConfig(config.model);
 		const configEffort = configModel ? config.effort.trim() : "";
 		const slotKey = slotKeyFor(delivery.agent.key, conversation.key);
+		const isOwnerMention = delivery.trigger.type === "mention" && delivery.trigger.event.pubkey === delivery.agent.owner;
+		const deliveryThreadRootId = conversation.root ?? (delivery.trigger.type === "mention" ? extractThreadRootFromEvent(delivery.trigger.event) : void 0);
+		let consumedQueueToggle = false;
 		while (true) {
 			await sessionControlsRuntime.waitForCompaction(slotKey);
 			const slot = getOrCreateSlot(delivery.agent.key, conversation.key);
@@ -3908,10 +4263,15 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 			};
 			const active = slot.active;
 			if (!active && slot.queue.length === 0) {
+				if (isOwnerMention && deliveryThreadRootId && !consumedQueueToggle) {
+					consumedQueueToggle = true;
+					consumeQueuedNext?.(conversation.channel, deliveryThreadRootId);
+				}
 				await startTurn(slot, { spec });
 				return;
 			}
-			const forceQueue = shouldQueueDelivery(delivery);
+			if (isOwnerMention && deliveryThreadRootId && !consumedQueueToggle) consumedQueueToggle = consumeQueuedNext?.(conversation.channel, deliveryThreadRootId) === true;
+			const forceQueue = consumedQueueToggle || shouldQueueDelivery(delivery);
 			const routeSteerMatches = typeof delivery.route === "function" && !deliveryModel && !deliveryEffort;
 			const canSteerActive = !forceQueue && active !== void 0 && slot.queue.length === 0 && (routeSteerMatches || active.model === resolvedModels.desiredModel && active.effort === resolvedModels.desiredEffort) && active.sandbox === config.sandbox && active.includeDefaultCustomizations === config.includeDefaultCustomizations && active.minimalPrompt === config.minimalPrompt && active.cwd === cwd;
 			if (canSteerActive && active.phase === "starting") {
@@ -3998,6 +4358,7 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 		await transcriptStore?.retire(agentKey);
 		await usageStore?.clearAgent(agentKey);
 		sessionControlsRuntime.notify();
+		notifyWorkState();
 	}
 	async function dispose() {
 		disposed = true;
@@ -4021,6 +4382,7 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 			await turn.closeMcp();
 		}));
 		transcriptStore?.dispose();
+		workStateListeners.clear();
 		await bridgePool.dispose();
 	}
 	async function runOnce(turn) {
@@ -4046,6 +4408,8 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 		retire,
 		dispose,
 		getConversationLabel: bindings.getConversationLabel,
+		hasWorkingAgentInThread,
+		subscribeWorkState,
 		sessions: bindings.sessions,
 		sessionControls: sessionControlsRuntime.controls,
 		bindings
@@ -7379,7 +7743,13 @@ function apply(ctx) {
 	const transcriptStore = createTranscriptStore(ctx.agents.storage);
 	const usageStore = createUsageStore(ctx.agents.storage);
 	const providerRuntime = createAntigravityProvider(ctx);
-	const runner = createHarnessRunner(ctx, bridgePool, transcriptStore, void 0, providerRuntime.getDefaults, usageStore);
+	const queueToggleStore = createQueueToggleStore();
+	const runner = createHarnessRunner(ctx, bridgePool, transcriptStore, void 0, providerRuntime.getDefaults, usageStore, (channelId, threadRootId) => queueToggleStore.consume(channelId, threadRootId));
+	const queueToggle = registerQueueToggle(ctx, {
+		store: queueToggleStore,
+		hasWorkingAgentInThread: runner.hasWorkingAgentInThread,
+		subscribeWorkState: runner.subscribeWorkState
+	});
 	const uiViews = createAntigravityUi({
 		ctx,
 		provider: providerRuntime.provider,
@@ -7401,6 +7771,7 @@ function apply(ctx) {
 		}
 	});
 	ctx.effect(() => () => {
+		queueToggle.dispose();
 		sopsCompletion.dispose();
 		uiViews.dispose();
 		return Promise.all([runner.dispose(), providerRuntime.dispose()]).then(() => void 0);

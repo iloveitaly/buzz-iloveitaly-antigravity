@@ -27,6 +27,8 @@ import type {
   ReactElement,
   ReactNamespace,
   RelayEvent,
+  Shortcut,
+  Shortcuts,
   StandaloneTurn,
   Transcript,
   TranscriptProps,
@@ -149,7 +151,9 @@ export type FakeBuzzContextOptions = {
     subviewUi?: boolean;
     saveButtonUi?: boolean;
     conversation?: boolean;
+    sendTools?: boolean;
     detailsPolicy?: boolean;
+    shortcuts?: boolean;
   };
   onListFiles?: (
     dir: string,
@@ -177,6 +181,7 @@ export type FakeBuzzHarness = {
   registeredCompletions: ComposerCompletion[];
   registeredTools: ComposerTool[];
   registeredDetailsPolicies: DetailsPolicy[];
+  registeredShortcuts: Shortcut[];
   getRegisteredType<Config = unknown>(id?: string): AgentType<Config>;
   setAgents(next: readonly Agent[]): void;
   storageData: Map<string, string>;
@@ -217,7 +222,9 @@ export function createFakeBuzzContext(options: FakeBuzzContextOptions = {}): Fak
     subviewUi: options.capabilities?.subviewUi ?? false,
     saveButtonUi: options.capabilities?.saveButtonUi ?? false,
     conversation: options.capabilities?.conversation ?? true,
+    sendTools: options.capabilities?.sendTools ?? true,
     detailsPolicy: options.capabilities?.detailsPolicy ?? true,
+    shortcuts: options.capabilities?.shortcuts ?? true,
   };
 
   const homeDir = options.homeDir ?? "/Users/test";
@@ -513,9 +520,19 @@ export function createFakeBuzzContext(options: FakeBuzzContextOptions = {}): Fak
   const registeredCompletions: ComposerCompletion[] = [];
   const registeredTools: ComposerTool[] = [];
   const registeredDetailsPolicies: DetailsPolicy[] = [];
+  const registeredShortcuts: Shortcut[] = [];
+
+  const shortcuts: Shortcuts | undefined = caps.shortcuts
+    ? {
+        register(shortcut: Shortcut) {
+          registeredShortcuts.push(shortcut);
+        },
+      }
+    : undefined;
 
   const conversation: Conversation | undefined = caps.conversation
     ? {
+        ...(caps.sendTools ? { sendTools: true as const } : {}),
         completionEntries: registeredCompletions,
         toolEntries: registeredTools,
         detailsPolicyEntries: registeredDetailsPolicies,
@@ -684,6 +701,7 @@ export function createFakeBuzzContext(options: FakeBuzzContextOptions = {}): Fak
     host,
     agents,
     ...(conversation ? { conversation } : {}),
+    ...(shortcuts ? { shortcuts } : {}),
     ...(pluginUi ? { ui: pluginUi } : {}),
     reflect: {
       get(name: string) {
@@ -695,6 +713,7 @@ export function createFakeBuzzContext(options: FakeBuzzContextOptions = {}): Fak
         if (name === "host") return host;
         if (name === "agents") return agents;
         if (name === "conversation") return conversation;
+        if (name === "shortcuts") return shortcuts;
         if (name === "react") return react;
         return undefined;
       },
@@ -722,6 +741,7 @@ export function createFakeBuzzContext(options: FakeBuzzContextOptions = {}): Fak
     registeredCompletions,
     registeredTools,
     registeredDetailsPolicies,
+    registeredShortcuts,
     getRegisteredType<Config = unknown>(id = "antigravity"): AgentType<Config> {
       const found = registeredTypes.find((t) => t.id === id);
       if (!found) {

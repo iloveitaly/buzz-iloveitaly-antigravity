@@ -118,13 +118,15 @@ describe("Agent-specific sops/ Markdown autocomplete", () => {
     try {
       await plugin.apply(harness.ctx);
       assert.equal(harness.registeredCompletions.length, 1);
-      assert.equal(harness.registeredTools.length, 1);
 
       const completion = harness.registeredCompletions[0];
       const CompletionComp = completion.component as (
         props: ComposerCompletionProps,
       ) => unknown;
-      const contextTool = harness.registeredTools[0];
+      const contextTool = harness.registeredTools.find(
+        (t) => t.id === "antigravity-sops-context",
+      )!;
+      assert.ok(contextTool, "must register antigravity-sops-context tool");
       const ToolComp = contextTool.component as (
         props: ComposerToolProps,
       ) => unknown;
@@ -262,7 +264,10 @@ describe("Agent-specific sops/ Markdown autocomplete", () => {
       const CompletionComp = completion.component as (
         props: ComposerCompletionProps,
       ) => unknown;
-      const contextTool = harness.registeredTools[0];
+      const contextTool = harness.registeredTools.find(
+        (t) => t.id === "antigravity-sops-context",
+      )!;
+      assert.ok(contextTool, "must register antigravity-sops-context tool");
       const ToolComp = contextTool.component as (
         props: ComposerToolProps,
       ) => unknown;

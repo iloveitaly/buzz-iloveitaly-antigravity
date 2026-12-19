@@ -1306,11 +1306,13 @@ declare module "@buzz/author" {
     scope: string;
     channelId: string;
     threadRootId?: string | undefined;
+    disabled?: boolean;
     recipients?: readonly ComposerRecipient[];
     audience?: Readonly<{
       recipients: readonly ComposerRecipient[];
       named?: boolean;
     }>;
+    focus?: () => void;
   }>;
 
   export type ComposerTool = Readonly<{
@@ -1355,6 +1357,39 @@ declare module "@buzz/author" {
   }>;
 
   // ---------------------------------------------------------------------------
+  // Shortcuts (src/features/shortcuts/service.ts)
+  // ---------------------------------------------------------------------------
+
+  export type KeyBinding = Readonly<{
+    key: string;
+    /** Command on Apple platforms, Control elsewhere. */
+    mod?: boolean;
+    /** Control beside Command on Apple platforms. */
+    ctrl?: boolean;
+    shift?: boolean;
+    alt?: boolean;
+  }>;
+
+  export type Shortcut = Readonly<{
+    id: string;
+    title: string;
+    binding: KeyBinding | readonly KeyBinding[];
+    run: () => void | Promise<void>;
+    when?: () => boolean;
+    allowInEditable?: boolean;
+    allowInModal?: boolean;
+    allowInVisit?: boolean;
+    repeat?: boolean;
+    order?: number;
+  }>;
+
+  export type Shortcuts = Readonly<{
+    register(shortcut: Shortcut): void;
+    pushScope?(handler: (event: unknown) => boolean | void): () => void;
+    onReload?(listener: () => void | Promise<void>): () => void;
+  }>;
+
+  // ---------------------------------------------------------------------------
   // Cordis Context (augmented by Buzz host)
   // ---------------------------------------------------------------------------
 
@@ -1367,6 +1402,7 @@ declare module "@buzz/author" {
     host: Host;
     agents: Agents;
     conversation?: Conversation;
+    shortcuts?: Shortcuts;
     /** Read with `ctx.reflect.get("ui")` so older hosts return `undefined`. */
     ui?: PluginUi;
     reflect: {

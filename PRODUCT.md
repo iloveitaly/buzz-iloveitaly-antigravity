@@ -46,8 +46,10 @@ Core goals:
 
 ### Follow-Up Messages: Steer vs. Queue & Visual Cues
 - **Steer by default:** Sending a follow-up message while an agent is actively working steers the active turn immediately, provided the runtime settings (model, thinking level, workspace, sandbox, and prompt flags) still match.
-- **Explicit queueing (`/queue` or `/q`):** Prefixing a message with `/queue` or `/q` (either at the start of the message or immediately after a leading `@Agent` mention) forces the message to queue behind the active turn instead of steering it.
-- **Clean prompt delivery:** The leading `/queue` or `/q` prefix is stripped before the agent sees the message—including if the active turn happened to finish right before the message arrived.
+- **One-keystroke thread queue toggle (`Ctrl+Q`):** While typing inside a thread where an Antigravity agent is actively working, press **`Ctrl+Q`** (rebindable in Buzz **Settings → Keyboard Shortcuts**) to arm queuing for the next message you send.
+  - **Armed-only Queue pill:** Hidden while in default steer mode; once toggled on, a clickable **`Queue ×`** pill appears right beside the **Send** button to confirm the next message will queue instead of steering. Press `Ctrl+Q` again or click the pill to switch back to steering.
+  - **Scoped & self-clearing:** Only activates inside threads while an Antigravity agent is actively working, disarms automatically as soon as your message is queued or the active turn finishes, and cannot be consumed by another person's message in a shared thread.
+- **Explicit prefix fallback (`/queue` or `/q`):** Prefixing a message with `/queue` or `/q` (at the start of the message or immediately after a leading `@Agent` mention) also forces queuing—useful outside desktop threads or from mobile—and the leading prefix is stripped before the agent sees the message.
 - **Automatic queueing & ordering:** Follow-ups that change model/thinking/runtime settings—or that arrive while another message is already queued—queue in strict FIFO order so later messages never jump ahead of earlier queued work.
 - **In-chat visual cues:** Ephemeral per-message activity bubbles distinguish state directly beneath each user message:
   - **Queued:** `Queued · waiting for current turn` (or `Queued · #2 in queue`, updating dynamically as earlier items finish or are stopped), transitioning to `Starting` once dequeued.
@@ -62,10 +64,9 @@ Core goals:
 - **Decision:** Follow-ups steer the active turn by default; users opt into queueing per message with `/queue` or `/q`.
 - **Rationale:** In live chat collaboration, mid-turn clarifications, corrections, and pivots are the most frequent follow-ups. Explicit `/queue` / `/q` covers the "do this next once you're done" case without forcing users to wait until the agent goes idle before typing their next task.
 
-### Inline prefix instead of a keyboard shortcut
-- **Decision:** Trigger queueing via a message prefix (`/queue`, `/q`) rather than a hotkey or custom send button.
-- **Rationale:** Buzz Desktop's plugin surface does not expose composer keybindings, custom send buttons, or steer-vs-queue delivery hints. A prefix works reliably across channels, threads, DMs, and Solo chats from a plugin alone.
-- **Known UX edge case:** Buzz Desktop's built-in `/` skill autocomplete may appear briefly while typing `/q` until Space is pressed; pressing Space dismisses it cleanly.
+### Armed-only `Ctrl+Q` thread toggle alongside `/queue` / `/q` prefix fallback
+- **Decision:** Provide **`Ctrl+Q`** (rebindable in Buzz Settings) to toggle next-message queuing inside active threads with an armed-only **`Queue ×`** pill beside Send, while keeping `/queue` and `/q` prefixes as a fallback.
+- **Rationale:** Pressing `Ctrl+Q` while typing avoids prefixing message text or accidentally triggering Buzz's `/` command autocomplete, and keeping the pill hidden until armed avoids adding composer clutter during normal steering. Keeping `/queue` and `/q` ensures queueing still works from top-level chats, mobile, or older Buzz Desktop builds.
 
 ### Ephemeral activity bubbles over emoji reactions for Queue/Steer cues
 - **Decision:** Communicate queued vs. steering status through Buzz's ephemeral per-message activity bubbles rather than emoji reactions.

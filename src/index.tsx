@@ -18,6 +18,7 @@ import {
   type AntigravityConfig,
 } from "./config.ts";
 import { createAntigravityProvider } from "./provider.ts";
+import { createQueueToggleStore, registerQueueToggle } from "./queue-toggle.tsx";
 import { createHarnessRunner } from "./runner.ts";
 import { ANTIGRAVITY_AGENT_TYPE, registerSopsCompletion } from "./sops-completion.ts";
 import { createActivityTab, createTranscriptStore } from "./transcript.tsx";
@@ -33,6 +34,7 @@ export function apply(ctx: Context): void {
   const transcriptStore = createTranscriptStore(ctx.agents.storage);
   const usageStore = createUsageStore(ctx.agents.storage);
   const providerRuntime = createAntigravityProvider(ctx);
+  const queueToggleStore = createQueueToggleStore();
   const runner = createHarnessRunner(
     ctx,
     bridgePool,
@@ -40,7 +42,13 @@ export function apply(ctx: Context): void {
     undefined,
     providerRuntime.getDefaults,
     usageStore,
+    (channelId, threadRootId) => queueToggleStore.consume(channelId, threadRootId),
   );
+  const queueToggle = registerQueueToggle(ctx, {
+    store: queueToggleStore,
+    hasWorkingAgentInThread: runner.hasWorkingAgentInThread,
+    subscribeWorkState: runner.subscribeWorkState,
+  });
   const uiViews = createAntigravityUi({
     ctx,
     provider: providerRuntime.provider,
@@ -69,6 +77,7 @@ export function apply(ctx: Context): void {
 
   ctx.effect(
     () => () => {
+      queueToggle.dispose();
       sopsCompletion.dispose();
       uiViews.dispose();
       return Promise.all([runner.dispose(), providerRuntime.dispose()]).then(() => undefined);

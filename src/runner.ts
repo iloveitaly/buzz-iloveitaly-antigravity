@@ -4,6 +4,7 @@ import type {
   Delivery,
   HarnessConversation,
   HarnessPrompt,
+  RelayEvent,
   SessionControls,
   StandaloneTurn,
   TurnResult,
@@ -81,10 +82,28 @@ export type HarnessRunner = Readonly<{
   retire(agentKey: string): Promise<void>;
   dispose(): Promise<void>;
   getConversationLabel(agentKey: string, conversationKey: string): string | undefined;
+  hasWorkingAgentInThread(
+    channelId: string,
+    threadRootId: string,
+    addressedPubkeys?: readonly string[],
+  ): boolean;
+  subscribeWorkState(listener: () => void): () => void;
   readonly sessions: AgentSessions;
   readonly sessionControls: SessionControls<AntigravityConfig>;
   readonly bindings: ConversationBindingStore;
 }>;
+
+function extractThreadRootFromEvent(event: RelayEvent): string | undefined {
+  let positional: string | undefined;
+  for (const tag of event.tags) {
+    if (tag[0] !== "e" || !tag[1]) continue;
+    if (tag[3] === "root") return tag[1];
+    if (!positional && tag[3] !== "mention") {
+      positional = tag[1];
+    }
+  }
+  return positional;
+}
 
 function extractTriggeringEventIds(delivery: Delivery<AntigravityConfig>): string[] {
   if (delivery.trigger.type === "mention") {
@@ -123,7 +142,10 @@ type SteerResult = "steered" | "ignored" | "closed";
 
 type ActiveConversationTurn = {
   readonly agentKey: string;
+  readonly agentPubkey: string;
   readonly conversationKey: string;
+  readonly channelId: string;
+  readonly threadRootId?: string;
   readonly cwd: string;
   readonly sandbox: boolean;
   readonly includeDefaultCustomizations: boolean;
@@ -186,14 +208,58 @@ export function createHarnessRunner(
   bindings = createConversationBindingStore(ctx.agents.storage),
   getProviderDefaults?: () => AntigravityProviderDefaults,
   usageStore?: UsageStore,
+  consumeQueuedNext?: (channelId: string, threadRootId: string) => boolean,
 ): HarnessRunner {
   const kit = ctx.agents.harness;
   const activeTurns = new Set<ActiveTurnCleanup>();
   const slots = new Map<string, ConversationSlot>();
+  const workStateListeners = new Set<() => void>();
   const bindingGenerations = new Map<string, number>();
   const agentRetireGenerations = new Map<string, number>();
   const runtimeConfigGenerations = new Map<string, number>();
   let disposed = false;
+
+  function notifyWorkState(): void {
+    for (const listener of Array.from(workStateListeners)) {
+      try {
+        listener();
+      } catch {
+        // Keep notifying remaining listeners even if one throws.
+      }
+    }
+  }
+
+  function hasWorkingAgentInThread(
+    channelId: string,
+    threadRootId: string,
+    addressedPubkeys?: readonly string[],
+  ): boolean {
+    if (!channelId || !threadRootId) return false;
+    const addressed =
+      addressedPubkeys && addressedPubkeys.length > 0 ? new Set(addressedPubkeys) : undefined;
+    for (const slot of slots.values()) {
+      const active = slot.active;
+      if (!active || active.phase === "closing") continue;
+      if (active.channelId !== channelId) continue;
+      // Thread-scoped turns match their exact thread; channel-scoped turns
+      // (threadRootId === undefined) handle follow-ups from any thread in the channel.
+      if (active.threadRootId !== undefined && active.threadRootId !== threadRootId) {
+        continue;
+      }
+      if (addressed && !addressed.has(active.agentPubkey)) {
+        continue;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  function subscribeWorkState(listener: () => void): () => void {
+    workStateListeners.add(listener);
+    return () => {
+      workStateListeners.delete(listener);
+    };
+  }
 
   function currentBindingGeneration(slotKey: string): number {
     return bindingGenerations.get(slotKey) ?? 0;
@@ -386,7 +452,10 @@ export function createHarnessRunner(
 
     const activeTurn: ActiveConversationTurn = {
       agentKey: delivery.agent.key,
+      agentPubkey: delivery.agent.pubkey,
       conversationKey: conversation.key,
+      channelId: conversation.channel,
+      ...(conversation.root ? { threadRootId: conversation.root } : {}),
       cwd,
       sandbox: config.sandbox,
       includeDefaultCustomizations: config.includeDefaultCustomizations,
@@ -407,6 +476,7 @@ export function createHarnessRunner(
     };
 
     slot.active = activeTurn;
+    notifyWorkState();
     if (alreadyAcknowledged) {
       delivery.step?.("Starting");
     }
@@ -503,6 +573,7 @@ export function createHarnessRunner(
         slot.active = undefined;
       }
       sessionControlsRuntime.notify();
+      notifyWorkState();
       activeTurn.resolveReadyForSteer();
       activeTurn.resolveFinished();
       if (!externalResolveDone) {
@@ -1122,6 +1193,7 @@ export function createHarnessRunner(
             slot.active = undefined;
           }
           sessionControlsRuntime.notify();
+          notifyWorkState();
           activeTurn.resolveReadyForSteer();
           activeTurn.resolveFinished();
           for (const resolve of doneResolvers) {
@@ -1185,6 +1257,15 @@ export function createHarnessRunner(
     const configEffort = configModel ? config.effort.trim() : "";
 
     const slotKey = slotKeyFor(delivery.agent.key, conversation.key);
+    const isOwnerMention =
+      delivery.trigger.type === "mention" &&
+      delivery.trigger.event.pubkey === delivery.agent.owner;
+    const deliveryThreadRootId =
+      conversation.root ??
+      (delivery.trigger.type === "mention"
+        ? extractThreadRootFromEvent(delivery.trigger.event)
+        : undefined);
+    let consumedQueueToggle = false;
 
     while (true) {
       await sessionControlsRuntime.waitForCompaction(slotKey);
@@ -1252,11 +1333,20 @@ export function createHarnessRunner(
 
       const active = slot.active;
       if (!active && slot.queue.length === 0) {
+        if (isOwnerMention && deliveryThreadRootId && !consumedQueueToggle) {
+          consumedQueueToggle = true;
+          consumeQueuedNext?.(conversation.channel, deliveryThreadRootId);
+        }
         await startTurn(slot, { spec });
         return;
       }
 
-      const forceQueue = shouldQueueDelivery(delivery);
+      if (isOwnerMention && deliveryThreadRootId && !consumedQueueToggle) {
+        consumedQueueToggle =
+          consumeQueuedNext?.(conversation.channel, deliveryThreadRootId) === true;
+      }
+
+      const forceQueue = consumedQueueToggle || shouldQueueDelivery(delivery);
       const routeSteerMatches =
         typeof delivery.route === "function" && !deliveryModel && !deliveryEffort;
       const canSteerActive =
@@ -1366,6 +1456,7 @@ export function createHarnessRunner(
     await transcriptStore?.retire(agentKey);
     await usageStore?.clearAgent(agentKey);
     sessionControlsRuntime.notify();
+    notifyWorkState();
   }
 
   async function dispose(): Promise<void> {
@@ -1390,6 +1481,7 @@ export function createHarnessRunner(
       }),
     );
     transcriptStore?.dispose();
+    workStateListeners.clear();
     await bridgePool.dispose();
   }
 
@@ -1422,6 +1514,8 @@ export function createHarnessRunner(
     retire,
     dispose,
     getConversationLabel: bindings.getConversationLabel,
+    hasWorkingAgentInThread,
+    subscribeWorkState,
     sessions: bindings.sessions,
     sessionControls: sessionControlsRuntime.controls,
     bindings,
