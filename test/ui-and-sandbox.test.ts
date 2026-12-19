@@ -982,6 +982,8 @@ describe("Antigravity Create, Settings, AGENTS.md status & Sandbox UI via apply(
               availableModels: [
                 { modelId: "gemini-4-neon-low", name: "Gemini 4 Neon (Low)" },
                 { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
+                { modelId: "gemini-helium-low", name: "Gemini Helium (Low)" },
+                { modelId: "gemini-helium-high", name: "Gemini Helium (High)" },
                 { modelId: "gemini-3.8-flash-medium", name: "Gemini 3.8 Flash (Medium)" },
               ],
             },
@@ -992,6 +994,7 @@ describe("Antigravity Create, Settings, AGENTS.md status & Sandbox UI via apply(
                 currentValue: "gemini-4-neon",
                 options: [
                   { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+                  { value: "gemini-helium", name: "Gemini Helium" },
                   { value: "gemini-3.8-flash", name: "Gemini 3.8 Flash" },
                 ],
               },
@@ -1039,9 +1042,22 @@ describe("Antigravity Create, Settings, AGENTS.md status & Sandbox UI via apply(
       (n) => n.type === "button" && n.props["aria-haspopup"] === "menu",
     );
     assert.ok(trigger);
-    assert.match(extractText(trigger), /Gemini 4 Neon/);
+    assert.match(extractText(trigger), /Gemini Helium/);
     assert.match(extractText(trigger), /Default/);
-    assert.match(extractText(trigger), /Automatic/);
+    assert.match(extractText(trigger), /High/);
+
+    // Out-of-the-box turn without explicit overrides applies built-in default Gemini Helium (High)
+    const defaultTurn = createFakeDelivery(agentType.defaults().config, {
+      eventId: "evt-builtin-default",
+      content: "Hello with built-in default",
+    });
+    await agentType.run!(defaultTurn.delivery);
+    assert.deepEqual(await defaultTurn.workingPromises[0], { ok: true });
+    assert.ok(
+      setConfigCalls.some((c) => c.configId === "model" && c.value === "gemini-helium"),
+      "Built-in default turn must select gemini-helium",
+    );
+    setConfigCalls.length = 0;
 
     (trigger.props.onClick as () => void)();
     await mounted.flush();

@@ -31,7 +31,10 @@ import {
   PROTECTION_UNAVAILABLE,
   type AntigravityConfig,
 } from "./config.ts";
-import type { AntigravityProviderDefaults } from "./provider.ts";
+import {
+  DEFAULT_PROVIDER_DEFAULTS,
+  type AntigravityProviderDefaults,
+} from "./provider.ts";
 import type { RuntimeConfigChange } from "./runner.ts";
 import {
   inspectWorkspaceAgentsMd,
@@ -71,10 +74,6 @@ export type AntigravityUiViews = Readonly<{
 }>;
 
 const EMPTY_MODELS: Models = { current: "", models: [] };
-const EMPTY_DEFAULTS: AntigravityProviderDefaults = Object.freeze({
-  model: "",
-  effort: "",
-});
 
 const WORKSPACE_ERROR_TEXT =
   "Workspace must be an absolute path (starting with /) or under your home directory (starting with ~/).";
@@ -291,13 +290,13 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
 
   function useProviderDefaults(): AntigravityProviderDefaults {
     const [defaults, setDefaults] = React.useState<AntigravityProviderDefaults>(
-      () => getDefaults?.() ?? EMPTY_DEFAULTS,
+      () => getDefaults?.() ?? DEFAULT_PROVIDER_DEFAULTS,
     );
     React.useEffect(() => {
-      setDefaults(getDefaults?.() ?? EMPTY_DEFAULTS);
+      setDefaults(getDefaults?.() ?? DEFAULT_PROVIDER_DEFAULTS);
       if (!subscribeDefaults) return undefined;
       return subscribeDefaults(() => {
-        setDefaults(getDefaults?.() ?? EMPTY_DEFAULTS);
+        setDefaults(getDefaults?.() ?? DEFAULT_PROVIDER_DEFAULTS);
       });
     }, []);
     return defaults;
@@ -1798,7 +1797,9 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
         ? "Loading…"
         : selectedModel?.label || defaults.model || "Default";
     const suffixText =
-      !(loading && catalog.models.length === 0) && !defaults.model && selectedModel
+      !(loading && catalog.models.length === 0) &&
+      defaultsEqual(defaults, DEFAULT_PROVIDER_DEFAULTS) &&
+      selectedModel
         ? "· Default"
         : "";
     const effortObj = defaults.effort
@@ -1987,7 +1988,7 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
         {
           kind: "action",
           label: "Use Antigravity default",
-          onSelect: () => persist(EMPTY_DEFAULTS),
+          onSelect: () => persist(DEFAULT_PROVIDER_DEFAULTS),
         },
         {
           kind: "action",
@@ -2197,10 +2198,10 @@ export function createAntigravityUi(deps: AntigravityUiDeps): AntigravityUiViews
                   setActiveFamily(null);
                   setActiveModelId(null);
                 }}
-                onClick={() => persist(EMPTY_DEFAULTS)}
+                onClick={() => persist(DEFAULT_PROVIDER_DEFAULTS)}
               >
                 <span style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}>
-                  <CheckMarkIcon visible={!defaults.model && !defaults.effort} />
+                  <CheckMarkIcon visible={defaultsEqual(defaults, DEFAULT_PROVIDER_DEFAULTS)} />
                   <span>Use Antigravity default</span>
                 </span>
               </button>

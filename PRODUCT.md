@@ -41,7 +41,7 @@ Core goals:
 
 ### Dynamic Models, Thinking Levels & Routing
 - Discovers available models and thinking levels directly from the user's local Antigravity installation.
-- Supports provider-wide defaults, per-agent defaults, per-message composer overrides (carried stickily through a conversation), unified New Agent configuration rows, and Buzz model-routing selections.
+- Defaults to **Gemini Helium (High)** out of the box, with overrides supported at the provider-wide, per-agent, and per-message composer levels (carried stickily through a conversation), plus unified New Agent configuration rows and Buzz model-routing selections.
 - Exposes model and thinking settings cleanly for agent inspection and settings-change proposals from other Buzz agents and workflows.
 
 ### Follow-Up Messages: Steer vs. Queue & Visual Cues

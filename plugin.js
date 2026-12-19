@@ -1060,23 +1060,24 @@ function formatAgentSummary(config) {
 	return parts.join(" · ");
 }
 var PROVIDER_DEFAULTS_STORAGE_KEY = "com.iloveitaly.antigravity.provider-defaults.v1";
-var EMPTY_PROVIDER_DEFAULTS = Object.freeze({
-	model: "",
-	effort: ""
+var DEFAULT_PROVIDER_DEFAULTS = Object.freeze({
+	model: "gemini-helium",
+	effort: "high"
 });
 function readStoredProviderDefaults(raw) {
-	if (!raw) return EMPTY_PROVIDER_DEFAULTS;
+	if (!raw) return DEFAULT_PROVIDER_DEFAULTS;
 	try {
 		const parsed = JSON.parse(raw);
-		if (!parsed || typeof parsed !== "object") return EMPTY_PROVIDER_DEFAULTS;
+		if (!parsed || typeof parsed !== "object") return DEFAULT_PROVIDER_DEFAULTS;
 		const model = typeof parsed.model === "string" ? parsed.model.trim() : "";
 		const effort = typeof parsed.effort === "string" ? parsed.effort.trim() : "";
+		if (!model && !effort) return DEFAULT_PROVIDER_DEFAULTS;
 		return Object.freeze({
 			model,
 			effort
 		});
 	} catch {
-		return EMPTY_PROVIDER_DEFAULTS;
+		return DEFAULT_PROVIDER_DEFAULTS;
 	}
 }
 var INSTALL_GUIDANCE = "Could not run `agy --version`. Install the Google Antigravity CLI (`agy`) so it is available on PATH, then sign in with `agy` or `agy acp --login` (or set `GEMINI_API_KEY` in your environment).";
@@ -1315,8 +1316,10 @@ function parseSessionModels(session) {
 	};
 }
 function buildAgentModelsResponse(catalog, agent, providerDefaults) {
+	const configuredModel = normalizeConfig(agent?.config).model.trim();
+	const providerDefaultModel = providerDefaults.model && catalog.models.some((m) => m.id === providerDefaults.model) ? providerDefaults.model : "";
 	return {
-		current: normalizeConfig(agent?.config).model.trim() || providerDefaults.model || catalog.defaultCurrent || catalog.models[0]?.id || "",
+		current: configuredModel || providerDefaultModel || catalog.defaultCurrent || catalog.models[0]?.id || "",
 		models: catalog.models.map((m) => ({
 			id: m.id,
 			label: m.label,
@@ -1351,15 +1354,18 @@ function createAntigravityProvider(ctx) {
 		} catch {}
 	}
 	async function saveDefaults(next) {
-		const normalized = Object.freeze({
-			model: next.model.trim(),
-			effort: next.effort.trim()
+		const trimmedModel = next.model.trim();
+		const trimmedEffort = next.effort.trim();
+		const isBuiltInDefault = !trimmedModel && !trimmedEffort || trimmedModel === DEFAULT_PROVIDER_DEFAULTS.model && trimmedEffort === DEFAULT_PROVIDER_DEFAULTS.effort;
+		const normalized = isBuiltInDefault ? DEFAULT_PROVIDER_DEFAULTS : Object.freeze({
+			model: trimmedModel,
+			effort: trimmedEffort
 		});
-		const payload = normalized.model || normalized.effort ? JSON.stringify({
+		const payload = isBuiltInDefault ? null : JSON.stringify({
 			version: 1,
 			model: normalized.model,
 			effort: normalized.effort
-		}) : null;
+		});
 		if (ctx.agents?.storage?.set) await ctx.agents.storage.set(PROVIDER_DEFAULTS_STORAGE_KEY, payload);
 		currentDefaults = normalized;
 		notifyDefaults();
@@ -6015,10 +6021,6 @@ var EMPTY_MODELS = {
 	current: "",
 	models: []
 };
-var EMPTY_DEFAULTS = Object.freeze({
-	model: "",
-	effort: ""
-});
 var WORKSPACE_ERROR_TEXT = "Workspace must be an absolute path (starting with /) or under your home directory (starting with ~/).";
 var SANDBOX_DESCRIPTION = "Off by default (Full access). Enable to run agy acp with --sandbox and restrict terminal commands using Antigravity's OS sandbox.";
 var FULL_ACCESS_NOTICE = "Full access (default): agy acp runs without --sandbox and has direct access to your workspace files, local tools, and network. Buzz Nostr keys stay inside Buzz.";
@@ -6139,12 +6141,12 @@ function createAntigravityUi(deps) {
 		return snap;
 	}
 	function useProviderDefaults() {
-		const [defaults, setDefaults] = React.useState(() => getDefaults?.() ?? EMPTY_DEFAULTS);
+		const [defaults, setDefaults] = React.useState(() => getDefaults?.() ?? DEFAULT_PROVIDER_DEFAULTS);
 		React.useEffect(() => {
-			setDefaults(getDefaults?.() ?? EMPTY_DEFAULTS);
+			setDefaults(getDefaults?.() ?? DEFAULT_PROVIDER_DEFAULTS);
 			if (!subscribeDefaults) return void 0;
 			return subscribeDefaults(() => {
-				setDefaults(getDefaults?.() ?? EMPTY_DEFAULTS);
+				setDefaults(getDefaults?.() ?? DEFAULT_PROVIDER_DEFAULTS);
 			});
 		}, []);
 		return defaults;
@@ -7169,7 +7171,7 @@ function createAntigravityUi(deps) {
 		const families = groupModelsByFamily(catalog.models);
 		const selectedModel = findSelectedModel(catalog, defaults.model);
 		const modelText = loading && catalog.models.length === 0 ? "Loading…" : selectedModel?.label || defaults.model || "Default";
-		const suffixText = !(loading && catalog.models.length === 0) && !defaults.model && selectedModel ? "· Default" : "";
+		const suffixText = !(loading && catalog.models.length === 0) && defaultsEqual(defaults, DEFAULT_PROVIDER_DEFAULTS) && selectedModel ? "· Default" : "";
 		const effortObj = defaults.effort ? selectedModel?.efforts.find((e) => e.id === defaults.effort) : void 0;
 		const effortText = loading && catalog.models.length === 0 ? "" : effortObj?.label || (defaults.effort ? defaults.effort : "Automatic");
 		const closeMenu = () => {
@@ -7333,7 +7335,7 @@ function createAntigravityUi(deps) {
 				{
 					kind: "action",
 					label: "Use Antigravity default",
-					onSelect: () => persist(EMPTY_DEFAULTS)
+					onSelect: () => persist(DEFAULT_PROVIDER_DEFAULTS)
 				},
 				{
 					kind: "action",
@@ -7488,12 +7490,12 @@ function createAntigravityUi(deps) {
 				setActiveFamily(null);
 				setActiveModelId(null);
 			},
-			onClick: () => persist(EMPTY_DEFAULTS)
+			onClick: () => persist(DEFAULT_PROVIDER_DEFAULTS)
 		}, /* @__PURE__ */ React.createElement("span", { style: {
 			display: "inline-flex",
 			alignItems: "center",
 			gap: "6px"
-		} }, /* @__PURE__ */ React.createElement(CheckMarkIcon, { visible: !defaults.model && !defaults.effort }), /* @__PURE__ */ React.createElement("span", null, "Use Antigravity default"))), /* @__PURE__ */ React.createElement("button", {
+		} }, /* @__PURE__ */ React.createElement(CheckMarkIcon, { visible: defaultsEqual(defaults, DEFAULT_PROVIDER_DEFAULTS) }), /* @__PURE__ */ React.createElement("span", null, "Use Antigravity default"))), /* @__PURE__ */ React.createElement("button", {
 			type: "button",
 			role: "menuitem",
 			className: "buzz-menu-item",

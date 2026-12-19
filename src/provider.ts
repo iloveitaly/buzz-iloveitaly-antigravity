@@ -39,21 +39,22 @@ export type AntigravityProviderDefaults = Readonly<{
   effort: string;
 }>;
 
-const EMPTY_PROVIDER_DEFAULTS: AntigravityProviderDefaults = Object.freeze({
-  model: "",
-  effort: "",
+export const DEFAULT_PROVIDER_DEFAULTS: AntigravityProviderDefaults = Object.freeze({
+  model: "gemini-helium",
+  effort: "high",
 });
 
 function readStoredProviderDefaults(raw: string | null | undefined): AntigravityProviderDefaults {
-  if (!raw) return EMPTY_PROVIDER_DEFAULTS;
+  if (!raw) return DEFAULT_PROVIDER_DEFAULTS;
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown> | null;
-    if (!parsed || typeof parsed !== "object") return EMPTY_PROVIDER_DEFAULTS;
+    if (!parsed || typeof parsed !== "object") return DEFAULT_PROVIDER_DEFAULTS;
     const model = typeof parsed.model === "string" ? parsed.model.trim() : "";
     const effort = typeof parsed.effort === "string" ? parsed.effort.trim() : "";
+    if (!model && !effort) return DEFAULT_PROVIDER_DEFAULTS;
     return Object.freeze({ model, effort });
   } catch {
-    return EMPTY_PROVIDER_DEFAULTS;
+    return DEFAULT_PROVIDER_DEFAULTS;
   }
 }
 
@@ -394,9 +395,13 @@ function buildAgentModelsResponse(
 ): Models {
   const config = normalizeConfig(agent?.config);
   const configuredModel = config.model.trim();
+  const providerDefaultModel =
+    providerDefaults.model && catalog.models.some((m) => m.id === providerDefaults.model)
+      ? providerDefaults.model
+      : "";
   const current =
     configuredModel ||
-    providerDefaults.model ||
+    providerDefaultModel ||
     catalog.defaultCurrent ||
     catalog.models[0]?.id ||
     "";
@@ -442,14 +447,21 @@ export function createAntigravityProvider(ctx: Context): AntigravityProviderRunt
   }
 
   async function saveDefaults(next: AntigravityProviderDefaults): Promise<void> {
-    const normalized: AntigravityProviderDefaults = Object.freeze({
-      model: next.model.trim(),
-      effort: next.effort.trim(),
-    });
-    const payload =
-      normalized.model || normalized.effort
-        ? JSON.stringify({ version: 1, model: normalized.model, effort: normalized.effort })
-        : null;
+    const trimmedModel = next.model.trim();
+    const trimmedEffort = next.effort.trim();
+    const isBuiltInDefault =
+      (!trimmedModel && !trimmedEffort) ||
+      (trimmedModel === DEFAULT_PROVIDER_DEFAULTS.model &&
+        trimmedEffort === DEFAULT_PROVIDER_DEFAULTS.effort);
+    const normalized: AntigravityProviderDefaults = isBuiltInDefault
+      ? DEFAULT_PROVIDER_DEFAULTS
+      : Object.freeze({
+          model: trimmedModel,
+          effort: trimmedEffort,
+        });
+    const payload = isBuiltInDefault
+      ? null
+      : JSON.stringify({ version: 1, model: normalized.model, effort: normalized.effort });
     if (ctx.agents?.storage?.set) {
       await ctx.agents.storage.set(PROVIDER_DEFAULTS_STORAGE_KEY, payload);
     }
