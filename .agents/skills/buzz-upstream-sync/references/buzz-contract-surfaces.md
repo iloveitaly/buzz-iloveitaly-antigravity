@@ -63,3 +63,48 @@ to external plugins:
 - **Per-agent MCP servers (`AgentType.mcpServers`):** Check `src/features/agents/mcp-servers.ts` (`mcpValues`) to see whether secret header/env retrieval still requires private Tauri `invoke("agent_mcp_env_values")` or bundled-only `mcpSlots`.
 - **Host file writes & managed processes:** Check `src/features/host/service.ts` for `this.bundled(...)` guards (`writeFile`, `copyFile`, `removeFile`, `envFolder`, `managed`, `chosen`).
 - **Local `buzzodz` manifest parser:** Check `strings "$(command -v buzzodz)" | grep -i "<key>"` before adding any newly introduced `manifest.json` field so `buzzodz plugin reload` does not reject the manifest.
+
+## 4. Multiplayer & Shared-Agent Access Watchlist
+
+Track upstream changes allowing other Buzz community members to `@mention`,
+wake, or share local/external agents. Check both the release diff and GitHub
+issues/PRs on every sync.
+
+### Upstream Files to Watch in Release Diffs
+- `src/features/agents/owner-attestation.ts` (`mayDirect`, `fromOwner` — owner-only wake gate introduced in `#5028`)
+- `src/features/agents/runner.ts` (`takesAsMention` — where non-owner mentions are admitted or dropped before `AgentType.run`)
+- `src/features/agents/agent-share.ts` & `relay-removal.ts` (`respond_to`: `"owner-only"` vs `"anyone"` / allowlist)
+- `src/features/agents/types.ts` (`AgentType.protection`, `protectionUnavailable`, `RemoteAgentType`, kind-30181 grants / `shared` agent flags)
+
+### Tracked GitHub Issues & PRs (`block/buzz-app`)
+- `#3369` — `respond_to` setting (`Only me` / `Anyone` / allowlist) in agent editor & share cards
+- `#5441` — Regression lifting the `#5028` `mayDirect` owner-only gate for allowed senders
+- `#5307` — Shared hosted agents (`Who can use it?` via `buzz-groups` + kind-30181 grants)
+- `#2334` & `#4028` — Agent protection follow-ups and fail-closed tool restrictions (relevant if Buzz gates non-owner local-agent access behind `AgentType.protection`)
+
+### Inspection Commands
+Check status of tracked items:
+```sh
+for n in 3369 5441 5307 2334 4028; do
+  gh api "repos/block/buzz-app/issues/$n" \
+    --jq '{number, state, updated_at, title}'
+done
+```
+
+Search for newly opened or recently updated multiplayer/shared-agent issues and PRs:
+```sh
+gh issue list --repo block/buzz-app --state all \
+  --search "respond_to OR mayDirect OR shared agent OR multiplayer OR mention-wake OR 30181" \
+  --limit 15 --json number,state,updatedAt,title
+
+gh pr list --repo block/buzz-app --state all \
+  --search "respond_to OR mayDirect OR shared agent OR multiplayer OR mention-wake OR 30181" \
+  --limit 15 --json number,state,mergedAt,title
+```
+
+Check whether any commits in `<from-tag>...<to-tag>` touched owner-attestation or shared-agent gating:
+```sh
+gh api "repos/block/buzz-app/compare/<from-tag>...<to-tag>" \
+  --jq '[.commits[] | {sha: .sha[0:8], msg: (.commit.message | split("\n")[0])}]
+    | map(select(.msg | test("respond_to|mayDirect|owner-attestation|shared agent|multiplayer|allowlist|30181|protection"; "i")))'
+```

@@ -16,7 +16,7 @@ Systematically inspect upstream `block/buzz-app` changes between this plugin's
 current target Buzz version and a newer Buzz Desktop release, filter for
 capabilities external plugins can actually use, immediately adopt beneficial and
 version-keeping updates, verify and reload the plugin, commit and push the
-changes, and report the full 3-bucket summary.
+changes, and report the full 4-section summary.
 
 For the exact upstream contract file map, `gh api` commands, and known
 bundled-only traps, read
@@ -57,6 +57,15 @@ Never rely on memory or stale notes for what the plugin already supports.
    - `src/features/conversation/contracts.ts`
    - Reference bundled harnesses (`src/bundled/acp/`, `src/bundled/claude-code/`)
      to verify real-world usage patterns and wiring conventions.
+3. **Audit multiplayer & community-access progress (always required):**
+   Check both the release diff (`src/features/agents/owner-attestation.ts`,
+   `src/features/agents/runner.ts` `mayDirect`/`takesAsMention`,
+   `src/features/agents/agent-share.ts` `respond_to`, `AgentType.protection`,
+   and kind-30181 grants/`shared` agent flows) **and** upstream GitHub
+   issues/PRs (see Section 4 of
+   [references/buzz-contract-surfaces.md](./references/buzz-contract-surfaces.md))
+   for any progress on allowing other community members to mention, wake, or
+   share local/external agents.
 
 ### 3. Filter External-Safe APIs from Bundled-Only and CLI Traps
 
@@ -82,7 +91,7 @@ Before adopting any new capability, verify two boundaries:
 
 ### 4. Triage Findings and Adopt Beneficial Updates Immediately
 
-Categorize findings into three clear buckets:
+Categorize findings into four clear sections:
 
 1. **Adopted in This Plugin** — Concrete API upgrades, vendored type syncs
    (to keep `types/buzz-author.d.ts` current with the target Buzz version), UI
@@ -93,12 +102,17 @@ Categorize findings into three clear buckets:
 3. **Not Applicable or Bundled-Only** — Explicitly list tempting upstream
    features that are bundled-only (with the exact reason) or unrelated to an
    agent harness, so the user knows they were evaluated and intentionally skipped.
+4. **Multiplayer & Shared-Agent Access Watchlist** — Always report whether the
+   release or tracked upstream GitHub issues/PRs (`#3369`, `#5441`, `#5307`,
+   `#2334`, `#4028`, plus any newly opened/merged ones) changed who can
+   mention, wake, or access local/external agents in shared channels, and
+   whether any action is unlocked for Antigravity.
 
 Unless the user asks for an audit-only report or an update involves a major
 behavioral/product tradeoff (such as publishing new chat messages or changing
 manifest host permissions), **implement the beneficial and version-keeping
 updates from bucket 1 immediately** (Steps 5–6), commit and push them, and
-present the 3-bucket summary once verified and reloaded. Only pause for
+present the 4-section summary once verified and reloaded. Only pause for
 confirmation on optional or product-tradeoff items.
 
 ### 5. Implement Beneficial & Version-Keeping Changes
