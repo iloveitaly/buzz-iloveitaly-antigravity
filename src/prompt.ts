@@ -284,6 +284,60 @@ export function withReferencedSkills(
   return promptText.trim().length > 0 ? `${promptText}\n\n${section}` : section;
 }
 
+const CONTEXT_SECTION_RE =
+  /(^|\n)<(thread-context|conversation-context)>\n([\s\S]*?)\n<\/\2>(?=\n|$)/;
+
+/**
+ * Removes messages that are still queued for future turns from Buzz's
+ * `<thread-context>` or `<conversation-context>` section when steering an
+ * active turn, so the active turn does not prematurely act on queued requests.
+ */
+export function stripQueuedMessagesFromTurnContext(
+  turnText: string,
+  queuedEventIds: ReadonlySet<string>,
+): string {
+  if (queuedEventIds.size === 0) return turnText;
+  const match = CONTEXT_SECTION_RE.exec(turnText);
+  if (!match) return turnText;
+
+  const [fullMatch, leadingBreak, tagName, body] = match;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body.trim());
+  } catch {
+    return turnText;
+  }
+  if (!isRecord(parsed) || !Array.isArray(parsed.messages)) {
+    return turnText;
+  }
+
+  const filtered = parsed.messages.filter((entry) => {
+    if (!isRecord(entry) || typeof entry.id !== "string") return true;
+    return !queuedEventIds.has(entry.id);
+  });
+  if (filtered.length === parsed.messages.length) {
+    return turnText;
+  }
+
+  const matchStart = match.index;
+  const matchEnd = matchStart + fullMatch.length;
+
+  if (filtered.length === 0) {
+    const before = turnText.slice(0, matchStart);
+    const after = turnText.slice(matchEnd).replace(/^\n+/, "");
+    const combined = before
+      ? `${before.replace(/\n+$/, "")}${after ? `\n\n${after}` : ""}`
+      : after;
+    return combined.replace("Thread context included below. ", "");
+  }
+
+  const updatedBlock = `${leadingBreak}<${tagName}>\n${quotedJson({
+    ...parsed,
+    messages: filtered,
+  })}\n</${tagName}>`;
+  return turnText.slice(0, matchStart) + updatedBlock + turnText.slice(matchEnd);
+}
+
 export function formatSteerPromptText(turnText: string): string {
   if (turnText.includes(`<${STEER_TAG}>`)) {
     return turnText.endsWith(STEER_NOTE) ? turnText : `${turnText}${STEER_NOTE}`;

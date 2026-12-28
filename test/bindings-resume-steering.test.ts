@@ -2289,4 +2289,211 @@ describe("Persistent Conversation Bindings, Resume & Mid-Turn Steering", () => {
       await harness.dispose();
     }
   });
+
+  it("steers the active turn immediately even when queued messages are waiting behind it, isolates queued context, and preserves FIFO order for queued turns", async () => {
+    const plugin = await loadPlugin();
+    const { stripQueuedMessagesFromTurnContext } = await import("../src/prompt.ts");
+
+    // Unit check: partial removal preserves non-queued context messages; full removal drops empty block
+    const partialPrompt = [
+      "<thread-context>",
+      JSON.stringify({
+        note: "Messages not yet shown",
+        total: 3,
+        truncated: false,
+        messages: [
+          { id: "evt-other", content: "Earlier teammate context" },
+          { id: "evt-q1", content: "/queue future task 1" },
+          { id: "evt-q2", content: "/q future task 2" },
+        ],
+      }),
+      "</thread-context>",
+      "",
+      "<context>",
+      "Thread context included below. Use `read` if needed.",
+      "</context>",
+      "",
+      "<buzz-event>",
+      JSON.stringify({ id: "evt-steer", content: "Steer now" }),
+      "</buzz-event>",
+    ].join("\n");
+
+    const partiallyStripped = stripQueuedMessagesFromTurnContext(
+      partialPrompt,
+      new Set(["evt-q1", "evt-q2"]),
+    );
+    assert.ok(partiallyStripped.includes("Earlier teammate context"));
+    assert.equal(partiallyStripped.includes("evt-q1"), false);
+    assert.equal(partiallyStripped.includes("evt-q2"), false);
+
+    const fullyStripped = stripQueuedMessagesFromTurnContext(
+      partialPrompt,
+      new Set(["evt-other", "evt-q1", "evt-q2"]),
+    );
+    assert.equal(fullyStripped.includes("<thread-context>"), false);
+    assert.equal(fullyStripped.includes("Thread context included below."), false);
+    assert.ok(fullyStripped.includes('"content":"Steer now"'));
+
+    // End-to-end check: steer active turn while queued messages wait (including a model-override queued item)
+    const promptResolvers: Array<(val: unknown) => void> = [];
+    const promptTexts: string[] = [];
+    let cursorSeq = 1;
+
+    const harness = createFakeBuzzContext({
+      homeDir: "/Users/alice",
+      harnessOverrides: {
+        turnPrompt: async (delivery, conversation) => {
+          const ev = delivery.trigger.type === "mention" ? delivery.trigger.event : undefined;
+          const includeQueuedContext = ev?.id === "evt-steer-while-queued";
+          const parts: string[] = [];
+          if (includeQueuedContext) {
+            parts.push(
+              `<thread-context>\n${JSON.stringify({
+                note: "Messages not yet shown",
+                total: 4,
+                truncated: false,
+                messages: [
+                  { id: "evt-q1", content: "/queue first queued task" },
+                  { id: "evt-q2", content: "queued with different model" },
+                ],
+              })}\n</thread-context>`,
+            );
+          }
+          parts.push(
+            `<context>\nScope: thread\nChannel: ${conversation.channel}\n${includeQueuedContext ? "Thread context included below. " : ""}Use read.\n</context>`,
+          );
+          parts.push(
+            `<buzz-event>\n${JSON.stringify({ id: ev?.id ?? "x", content: ev?.content ?? "" })}\n</buzz-event>`,
+          );
+          return {
+            text: parts.join("\n\n"),
+            cursor: `c-${cursorSeq++}`,
+            restore: () => {},
+          };
+        },
+      },
+      onSpawn: () => ({
+        handlers: {
+          "session/prompt": (params) => {
+            const blocks = (params.prompt as Array<{ text?: string }>) ?? [];
+            promptTexts.push(blocks.map((b) => b.text ?? "").join(""));
+            return new Promise((resolve) => {
+              promptResolvers.push(resolve);
+            });
+          },
+        },
+      }),
+    });
+
+    try {
+      await plugin.apply(harness.ctx);
+      const agentType = harness.getRegisteredType<AntigravityConfig>("antigravity");
+      const cfg: AntigravityConfig = {
+        ...agentType.defaults().config,
+        workspace: "~/work",
+        scope: "thread",
+        model: "gemini-4-neon",
+        effort: "high",
+      };
+
+      // Turn 1 starts active
+      const d1 = createFakeDelivery<AntigravityConfig>(cfg, {
+        channelId: "chan-sq",
+        rootId: "root-sq",
+        eventId: "evt-1",
+        content: "Initial work",
+      });
+      await agentType.run!(d1.delivery);
+      assert.equal(promptResolvers.length, 1);
+
+      // Queue #1 via /queue (same model)
+      const dQ1 = createFakeDelivery<AntigravityConfig>(cfg, {
+        channelId: "chan-sq",
+        rootId: "root-sq",
+        eventId: "evt-q1",
+        content: "/queue first queued task",
+      });
+      await agentType.run!(dQ1.delivery);
+
+      // Queue #2 with a different model override (must NOT hijack active turn's sticky model)
+      const dQ2 = createFakeDelivery<AntigravityConfig>(cfg, {
+        channelId: "chan-sq",
+        rootId: "root-sq",
+        eventId: "evt-q2",
+        content: "queued with different model",
+        model: "gemini-3.8-flash",
+        effort: "low",
+      });
+      await agentType.run!(dQ2.delivery);
+
+      assert.equal(promptResolvers.length, 1);
+      assert.deepEqual(dQ1.steps, [{ tool: "Queued", target: "waiting for current turn" }]);
+      assert.deepEqual(dQ2.steps, [{ tool: "Queued", target: "#2 in queue" }]);
+
+      // Un-queued follow-up (empty picker) MUST steer active Turn 1 immediately!
+      const dSteer = createFakeDelivery<AntigravityConfig>(cfg, {
+        channelId: "chan-sq",
+        rootId: "root-sq",
+        eventId: "evt-steer-while-queued",
+        content: "Please adjust active work now",
+      });
+      await agentType.run!(dSteer.delivery);
+
+      assert.deepEqual(
+        dSteer.acknowledgedCalls,
+        [{ steering: true }],
+        "un-queued follow-up must steer active turn even while messages are queued",
+      );
+      assert.equal(dSteer.acceptedCount, 1);
+      assert.deepEqual(dSteer.steps, [{ tool: "Steering", target: undefined }]);
+      assert.equal(d1.supersededCount, 1);
+      assert.equal(promptResolvers.length, 2, "steer must dispatch concurrent session/prompt");
+
+      // Queued messages must be stripped from the steer prompt's <thread-context>
+      assert.ok(promptTexts[1].includes("Please adjust active work now"));
+      assert.equal(
+        promptTexts[1].includes("first queued task"),
+        false,
+        "queued message #1 must not leak into steer prompt context",
+      );
+      assert.equal(
+        promptTexts[1].includes("queued with different model"),
+        false,
+        "queued message #2 must not leak into steer prompt context",
+      );
+      assert.equal(promptTexts[1].includes("<thread-context>"), false);
+
+      // Queued items must remain waiting in FIFO order
+      assert.equal(dQ1.acceptedCount, 0);
+      assert.equal(dQ2.acceptedCount, 0);
+
+      // Finish active turn (initial + steer) -> Queue #1 dequeues first, then Queue #2
+      promptResolvers[0]({ stopReason: "end_turn" });
+      promptResolvers[1]({ stopReason: "end_turn" });
+      assert.deepEqual(await d1.workingPromises[0], { ok: true });
+      assert.deepEqual(await dSteer.workingPromises[0], { ok: true });
+
+      const peer = harness.spawns[0].peer;
+      await peer.waitForRequest("session/prompt", (req) => {
+        const blocks = req.params?.prompt as Array<{ text: string }> | undefined;
+        return Boolean(blocks?.[0]?.text.includes("first queued task"));
+      });
+      assert.equal(dQ1.acceptedCount, 1);
+      assert.equal(dQ2.acceptedCount, 0);
+
+      promptResolvers[2]({ stopReason: "end_turn" });
+      assert.deepEqual(await dQ1.workingPromises[0], { ok: true });
+
+      await peer.waitForRequest("session/prompt", (req) => {
+        const blocks = req.params?.prompt as Array<{ text: string }> | undefined;
+        return Boolean(blocks?.[0]?.text.includes("queued with different model"));
+      });
+      assert.equal(dQ2.acceptedCount, 1);
+
+      promptResolvers[3]({ stopReason: "end_turn" });
+      assert.deepEqual(await dQ2.workingPromises[0], { ok: true });
+    } finally {
+      await harness.dispose();
+    }
+  });
 });

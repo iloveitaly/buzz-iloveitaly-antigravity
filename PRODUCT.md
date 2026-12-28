@@ -45,12 +45,12 @@ Core goals:
 - Exposes model and thinking settings cleanly for agent inspection and settings-change proposals from other Buzz agents and workflows.
 
 ### Follow-Up Messages: Steer vs. Queue & Visual Cues
-- **Steer by default:** Sending a follow-up message while an agent is actively working steers the active turn immediately, provided the runtime settings (model, thinking level, workspace, sandbox, and prompt flags) still match.
+- **Steer by default:** Sending a follow-up message while an agent is actively working steers the active turn immediately—even if other messages are already queued behind it—provided the runtime settings (model, thinking level, workspace, sandbox, and prompt flags) still match the active turn. Still-queued messages stay isolated from the steering prompt and run next in FIFO order once the active turn completes.
 - **One-keystroke thread queue toggle (`Ctrl+Q`):** While typing inside a thread where an Antigravity agent is actively working, press **`Ctrl+Q`** (rebindable in Buzz **Settings → Keyboard Shortcuts**) to arm queuing for the next message you send.
   - **Armed-only Queue pill:** Hidden while in default steer mode; once toggled on, a clickable **`Queue ×`** pill appears right beside the **Send** button to confirm the next message will queue instead of steering. Press `Ctrl+Q` again or click the pill to switch back to steering.
   - **Scoped & self-clearing:** Only activates inside threads while an Antigravity agent is actively working, disarms automatically as soon as your message is queued or the active turn finishes, and cannot be consumed by another person's message in a shared thread.
 - **Explicit prefix fallback (`/queue` or `/q`):** Prefixing a message with `/queue` or `/q` (at the start of the message or immediately after a leading `@Agent` mention) also forces queuing—useful outside desktop threads or from mobile—and the leading prefix is stripped before the agent sees the message.
-- **Automatic queueing & ordering:** Follow-ups that change model/thinking/runtime settings—or that arrive while another message is already queued—queue in strict FIFO order so later messages never jump ahead of earlier queued work.
+- **Automatic queueing & ordering:** Follow-ups that change model/thinking/runtime settings relative to the active turn queue automatically behind it in strict FIFO order alongside any explicitly queued messages.
 - **In-chat visual cues:** Ephemeral per-message activity bubbles distinguish state directly beneath each user message:
   - **Queued:** `Queued · waiting for current turn` (or `Queued · #2 in queue`, updating dynamically as earlier items finish or are stopped), transitioning to `Starting` once dequeued.
   - **Steering:** `Steering` immediately upon handoff, transitioning cleanly into live agent activity (`thinking`, tool calls, `writing reply`) on the next update.

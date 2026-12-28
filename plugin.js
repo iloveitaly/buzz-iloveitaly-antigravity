@@ -2632,6 +2632,42 @@ function withReferencedSkills(promptText, delivery) {
 	const section = `<referenced-skills>\nThe owner's message asks you to use these skills on this device. Read each SKILL.md before you start (literal paths): ${quoteLiteralPaths(paths)}.\n</referenced-skills>`;
 	return promptText.trim().length > 0 ? `${promptText}\n\n${section}` : section;
 }
+var CONTEXT_SECTION_RE = /(^|\n)<(thread-context|conversation-context)>\n([\s\S]*?)\n<\/\2>(?=\n|$)/;
+/**
+* Removes messages that are still queued for future turns from Buzz's
+* `<thread-context>` or `<conversation-context>` section when steering an
+* active turn, so the active turn does not prematurely act on queued requests.
+*/
+function stripQueuedMessagesFromTurnContext(turnText, queuedEventIds) {
+	if (queuedEventIds.size === 0) return turnText;
+	const match = CONTEXT_SECTION_RE.exec(turnText);
+	if (!match) return turnText;
+	const [fullMatch, leadingBreak, tagName, body] = match;
+	let parsed;
+	try {
+		parsed = JSON.parse(body.trim());
+	} catch {
+		return turnText;
+	}
+	if (!isRecord(parsed) || !Array.isArray(parsed.messages)) return turnText;
+	const filtered = parsed.messages.filter((entry) => {
+		if (!isRecord(entry) || typeof entry.id !== "string") return true;
+		return !queuedEventIds.has(entry.id);
+	});
+	if (filtered.length === parsed.messages.length) return turnText;
+	const matchStart = match.index;
+	const matchEnd = matchStart + fullMatch.length;
+	if (filtered.length === 0) {
+		const before = turnText.slice(0, matchStart);
+		const after = turnText.slice(matchEnd).replace(/^\n+/, "");
+		return (before ? `${before.replace(/\n+$/, "")}${after ? `\n\n${after}` : ""}` : after).replace("Thread context included below. ", "");
+	}
+	const updatedBlock = `${leadingBreak}<${tagName}>\n${quotedJson({
+		...parsed,
+		messages: filtered
+	})}\n</${tagName}>`;
+	return turnText.slice(0, matchStart) + updatedBlock + turnText.slice(matchEnd);
+}
 function formatSteerPromptText(turnText) {
 	if (turnText.includes(`<${STEER_TAG}>`)) return turnText.endsWith("\n\nNote: A new message arrived while you were working. Continue your in-progress work and incorporate the new message if it's relevant; if it's unrelated, you may briefly acknowledge it and carry on.") ? turnText : `${turnText}${STEER_NOTE}`;
 	const open = `\n<${EVENT_TAG}>\n`;
@@ -4042,7 +4078,9 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 					}
 					if (steerEffort) activeTurn.stickyEffort = steerEffort;
 					if (steerDelivery.trigger.type === "mention") hasMentionTrigger = true;
-					const steerPromptText = formatSteerPromptText(withReferencedSkills(steerPrompt.text, steerDelivery));
+					const queuedEventIds = /* @__PURE__ */ new Set();
+					for (const queuedItem of slot.queue) if (queuedItem.spec.delivery.trigger.type === "mention" && queuedItem.spec.delivery.trigger.event.id) queuedEventIds.add(queuedItem.spec.delivery.trigger.event.id);
+					const steerPromptText = formatSteerPromptText(withReferencedSkills(stripQueuedMessagesFromTurnContext(steerPrompt.text, queuedEventIds), steerDelivery));
 					turnTranscript?.recordSteer({
 						text: steerPromptText,
 						triggeringEventIds: extractTriggeringEventIds(steerDelivery),
@@ -4219,20 +4257,12 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 				cleanupSlotIfEmpty(slot);
 				return;
 			}
-			let inheritedStickyModel = "";
-			let inheritedStickyEffort = "";
-			if (slot.queue.length > 0) {
-				const lastQueued = slot.queue[slot.queue.length - 1];
-				if (lastQueued.spec.cwd === cwd) {
-					inheritedStickyModel = lastQueued.spec.stickyModel;
-					inheritedStickyEffort = lastQueued.spec.stickyEffort;
+			const active = slot.active;
+			if (!active && slot.queue.length === 0) {
+				if (isOwnerMention && deliveryThreadRootId && !consumedQueueToggle) {
+					consumedQueueToggle = true;
+					consumeQueuedNext?.(conversation.channel, deliveryThreadRootId);
 				}
-			} else if (slot.active) {
-				if (slot.active.cwd === cwd) {
-					inheritedStickyModel = slot.active.stickyModel;
-					inheritedStickyEffort = slot.active.stickyEffort;
-				}
-			} else {
 				const existing = await bindings.get(delivery.agent.key, conversation.key);
 				if (delivery.signal.aborted || !delivery.current()) {
 					delivery.ignored?.();
@@ -4240,16 +4270,69 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 					return;
 				}
 				if (slot.active || slot.queue.length > 0) continue;
-				if (existing && existing.workspace === cwd) {
-					inheritedStickyModel = existing.model?.trim() || "";
-					inheritedStickyEffort = existing.effort?.trim() || "";
-				}
+				const resolvedModels = resolveTurnModelAndEffort({
+					deliveryModel,
+					deliveryEffort,
+					inheritedStickyModel: existing && existing.workspace === cwd ? existing.model?.trim() || "" : "",
+					inheritedStickyEffort: existing && existing.workspace === cwd ? existing.effort?.trim() || "" : "",
+					configModel,
+					configEffort,
+					providerDefaults
+				});
+				await startTurn(slot, { spec: {
+					delivery,
+					config,
+					conversation,
+					cwd,
+					agentWorkspace,
+					hasConversationFolder,
+					stickyModel: resolvedModels.stickyModel,
+					stickyEffort: resolvedModels.stickyEffort,
+					desiredModel: resolvedModels.desiredModel,
+					desiredEffort: resolvedModels.desiredEffort,
+					runtimeConfigGeneration: currentRuntimeConfigGeneration(delivery.agent.key)
+				} });
+				return;
 			}
-			const resolvedModels = resolveTurnModelAndEffort({
+			if (isOwnerMention && deliveryThreadRootId && !consumedQueueToggle) consumedQueueToggle = consumeQueuedNext?.(conversation.channel, deliveryThreadRootId) === true;
+			const forceQueue = consumedQueueToggle || shouldQueueDelivery(delivery);
+			const routeSteerMatches = typeof delivery.route === "function" && !deliveryModel && !deliveryEffort;
+			const steerModels = resolveTurnModelAndEffort({
 				deliveryModel,
 				deliveryEffort,
-				inheritedStickyModel,
-				inheritedStickyEffort,
+				inheritedStickyModel: active && active.cwd === cwd ? active.stickyModel : "",
+				inheritedStickyEffort: active && active.cwd === cwd ? active.stickyEffort : "",
+				configModel,
+				configEffort,
+				providerDefaults
+			});
+			const canSteerActive = !forceQueue && active !== void 0 && (routeSteerMatches || active.model === steerModels.desiredModel && active.effort === steerModels.desiredEffort) && active.sandbox === config.sandbox && active.includeDefaultCustomizations === config.includeDefaultCustomizations && active.minimalPrompt === config.minimalPrompt && active.cwd === cwd;
+			if (canSteerActive && active.phase === "starting") {
+				await active.readyForSteer;
+				continue;
+			}
+			if (canSteerActive && active.phase === "running" && active.steer) {
+				const result = await active.steer(delivery, conversation);
+				if (result === "steered" || result === "ignored") return;
+				continue;
+			}
+			let queueStickyModel = "";
+			let queueStickyEffort = "";
+			if (slot.queue.length > 0) {
+				const lastQueued = slot.queue[slot.queue.length - 1];
+				if (lastQueued.spec.cwd === cwd) {
+					queueStickyModel = lastQueued.spec.stickyModel;
+					queueStickyEffort = lastQueued.spec.stickyEffort;
+				}
+			} else if (active && active.cwd === cwd) {
+				queueStickyModel = active.stickyModel;
+				queueStickyEffort = active.stickyEffort;
+			}
+			const queuedModels = resolveTurnModelAndEffort({
+				deliveryModel,
+				deliveryEffort,
+				inheritedStickyModel: queueStickyModel,
+				inheritedStickyEffort: queueStickyEffort,
 				configModel,
 				configEffort,
 				providerDefaults
@@ -4261,34 +4344,12 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 				cwd,
 				agentWorkspace,
 				hasConversationFolder,
-				stickyModel: resolvedModels.stickyModel,
-				stickyEffort: resolvedModels.stickyEffort,
-				desiredModel: resolvedModels.desiredModel,
-				desiredEffort: resolvedModels.desiredEffort,
+				stickyModel: queuedModels.stickyModel,
+				stickyEffort: queuedModels.stickyEffort,
+				desiredModel: queuedModels.desiredModel,
+				desiredEffort: queuedModels.desiredEffort,
 				runtimeConfigGeneration: currentRuntimeConfigGeneration(delivery.agent.key)
 			};
-			const active = slot.active;
-			if (!active && slot.queue.length === 0) {
-				if (isOwnerMention && deliveryThreadRootId && !consumedQueueToggle) {
-					consumedQueueToggle = true;
-					consumeQueuedNext?.(conversation.channel, deliveryThreadRootId);
-				}
-				await startTurn(slot, { spec });
-				return;
-			}
-			if (isOwnerMention && deliveryThreadRootId && !consumedQueueToggle) consumedQueueToggle = consumeQueuedNext?.(conversation.channel, deliveryThreadRootId) === true;
-			const forceQueue = consumedQueueToggle || shouldQueueDelivery(delivery);
-			const routeSteerMatches = typeof delivery.route === "function" && !deliveryModel && !deliveryEffort;
-			const canSteerActive = !forceQueue && active !== void 0 && slot.queue.length === 0 && (routeSteerMatches || active.model === resolvedModels.desiredModel && active.effort === resolvedModels.desiredEffort) && active.sandbox === config.sandbox && active.includeDefaultCustomizations === config.includeDefaultCustomizations && active.minimalPrompt === config.minimalPrompt && active.cwd === cwd;
-			if (canSteerActive && active.phase === "starting") {
-				await active.readyForSteer;
-				continue;
-			}
-			if (canSteerActive && active.phase === "running" && active.steer) {
-				const result = await active.steer(delivery, conversation);
-				if (result === "steered" || result === "ignored") return;
-				continue;
-			}
 			let resolveDone;
 			const done = new Promise((resolve) => {
 				resolveDone = resolve;

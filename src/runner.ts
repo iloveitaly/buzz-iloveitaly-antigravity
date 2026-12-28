@@ -42,6 +42,7 @@ import {
   buildSystemPrompt,
   formatSteerPromptText,
   shouldQueueDelivery,
+  stripQueuedMessagesFromTurnContext,
   stripQueuePrefixFromTurnPrompt,
   withReferencedSkills,
 } from "./prompt.ts";
@@ -1024,8 +1025,21 @@ export function createHarnessRunner(
             hasMentionTrigger = true;
           }
 
+          const queuedEventIds = new Set<string>();
+          for (const queuedItem of slot.queue) {
+            if (
+              queuedItem.spec.delivery.trigger.type === "mention" &&
+              queuedItem.spec.delivery.trigger.event.id
+            ) {
+              queuedEventIds.add(queuedItem.spec.delivery.trigger.event.id);
+            }
+          }
+          const cleanedSteerPromptText = stripQueuedMessagesFromTurnContext(
+            steerPrompt.text,
+            queuedEventIds,
+          );
           const steerPromptText = formatSteerPromptText(
-            withReferencedSkills(steerPrompt.text, steerDelivery),
+            withReferencedSkills(cleanedSteerPromptText, steerDelivery),
           );
           turnTranscript?.recordSteer({
             text: steerPromptText,
@@ -1278,20 +1292,12 @@ export function createHarnessRunner(
         return;
       }
 
-      let inheritedStickyModel = "";
-      let inheritedStickyEffort = "";
-      if (slot.queue.length > 0) {
-        const lastQueued = slot.queue[slot.queue.length - 1];
-        if (lastQueued.spec.cwd === cwd) {
-          inheritedStickyModel = lastQueued.spec.stickyModel;
-          inheritedStickyEffort = lastQueued.spec.stickyEffort;
+      const active = slot.active;
+      if (!active && slot.queue.length === 0) {
+        if (isOwnerMention && deliveryThreadRootId && !consumedQueueToggle) {
+          consumedQueueToggle = true;
+          consumeQueuedNext?.(conversation.channel, deliveryThreadRootId);
         }
-      } else if (slot.active) {
-        if (slot.active.cwd === cwd) {
-          inheritedStickyModel = slot.active.stickyModel;
-          inheritedStickyEffort = slot.active.stickyEffort;
-        }
-      } else {
         const existing = await bindings.get(delivery.agent.key, conversation.key);
         if (delivery.signal.aborted || !delivery.current()) {
           delivery.ignored?.();
@@ -1301,42 +1307,32 @@ export function createHarnessRunner(
         if (slot.active || slot.queue.length > 0) {
           continue;
         }
-        if (existing && existing.workspace === cwd) {
-          inheritedStickyModel = existing.model?.trim() || "";
-          inheritedStickyEffort = existing.effort?.trim() || "";
-        }
-      }
-
-      const resolvedModels = resolveTurnModelAndEffort({
-        deliveryModel,
-        deliveryEffort,
-        inheritedStickyModel,
-        inheritedStickyEffort,
-        configModel,
-        configEffort,
-        providerDefaults,
-      });
-
-      const spec: TurnSpec = {
-        delivery,
-        config,
-        conversation,
-        cwd,
-        agentWorkspace,
-        hasConversationFolder,
-        stickyModel: resolvedModels.stickyModel,
-        stickyEffort: resolvedModels.stickyEffort,
-        desiredModel: resolvedModels.desiredModel,
-        desiredEffort: resolvedModels.desiredEffort,
-        runtimeConfigGeneration: currentRuntimeConfigGeneration(delivery.agent.key),
-      };
-
-      const active = slot.active;
-      if (!active && slot.queue.length === 0) {
-        if (isOwnerMention && deliveryThreadRootId && !consumedQueueToggle) {
-          consumedQueueToggle = true;
-          consumeQueuedNext?.(conversation.channel, deliveryThreadRootId);
-        }
+        const inheritedStickyModel =
+          existing && existing.workspace === cwd ? existing.model?.trim() || "" : "";
+        const inheritedStickyEffort =
+          existing && existing.workspace === cwd ? existing.effort?.trim() || "" : "";
+        const resolvedModels = resolveTurnModelAndEffort({
+          deliveryModel,
+          deliveryEffort,
+          inheritedStickyModel,
+          inheritedStickyEffort,
+          configModel,
+          configEffort,
+          providerDefaults,
+        });
+        const spec: TurnSpec = {
+          delivery,
+          config,
+          conversation,
+          cwd,
+          agentWorkspace,
+          hasConversationFolder,
+          stickyModel: resolvedModels.stickyModel,
+          stickyEffort: resolvedModels.stickyEffort,
+          desiredModel: resolvedModels.desiredModel,
+          desiredEffort: resolvedModels.desiredEffort,
+          runtimeConfigGeneration: currentRuntimeConfigGeneration(delivery.agent.key),
+        };
         await startTurn(slot, { spec });
         return;
       }
@@ -1349,13 +1345,27 @@ export function createHarnessRunner(
       const forceQueue = consumedQueueToggle || shouldQueueDelivery(delivery);
       const routeSteerMatches =
         typeof delivery.route === "function" && !deliveryModel && !deliveryEffort;
+
+      // Evaluate steering compatibility against the currently active turn (not any
+      // queued follow-ups waiting behind it) so un-queued messages continue to steer
+      // even when earlier messages were explicitly queued with Ctrl+Q or /queue.
+      const activeStickyModel = active && active.cwd === cwd ? active.stickyModel : "";
+      const activeStickyEffort = active && active.cwd === cwd ? active.stickyEffort : "";
+      const steerModels = resolveTurnModelAndEffort({
+        deliveryModel,
+        deliveryEffort,
+        inheritedStickyModel: activeStickyModel,
+        inheritedStickyEffort: activeStickyEffort,
+        configModel,
+        configEffort,
+        providerDefaults,
+      });
       const canSteerActive =
         !forceQueue &&
         active !== undefined &&
-        slot.queue.length === 0 &&
         (routeSteerMatches ||
-          (active.model === resolvedModels.desiredModel &&
-            active.effort === resolvedModels.desiredEffort)) &&
+          (active.model === steerModels.desiredModel &&
+            active.effort === steerModels.desiredEffort)) &&
         active.sandbox === config.sandbox &&
         active.includeDefaultCustomizations === config.includeDefaultCustomizations &&
         active.minimalPrompt === config.minimalPrompt &&
@@ -1373,6 +1383,43 @@ export function createHarnessRunner(
         }
         continue;
       }
+
+      let queueStickyModel = "";
+      let queueStickyEffort = "";
+      if (slot.queue.length > 0) {
+        const lastQueued = slot.queue[slot.queue.length - 1];
+        if (lastQueued.spec.cwd === cwd) {
+          queueStickyModel = lastQueued.spec.stickyModel;
+          queueStickyEffort = lastQueued.spec.stickyEffort;
+        }
+      } else if (active && active.cwd === cwd) {
+        queueStickyModel = active.stickyModel;
+        queueStickyEffort = active.stickyEffort;
+      }
+
+      const queuedModels = resolveTurnModelAndEffort({
+        deliveryModel,
+        deliveryEffort,
+        inheritedStickyModel: queueStickyModel,
+        inheritedStickyEffort: queueStickyEffort,
+        configModel,
+        configEffort,
+        providerDefaults,
+      });
+
+      const spec: TurnSpec = {
+        delivery,
+        config,
+        conversation,
+        cwd,
+        agentWorkspace,
+        hasConversationFolder,
+        stickyModel: queuedModels.stickyModel,
+        stickyEffort: queuedModels.stickyEffort,
+        desiredModel: queuedModels.desiredModel,
+        desiredEffort: queuedModels.desiredEffort,
+        runtimeConfigGeneration: currentRuntimeConfigGeneration(delivery.agent.key),
+      };
 
       let resolveDone!: (outcome: TurnOutcome) => void;
       const done = new Promise<TurnOutcome>((resolve) => {
