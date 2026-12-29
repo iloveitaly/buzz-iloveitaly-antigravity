@@ -7,7 +7,7 @@ export const LIFECYCLE_RPC_TIMEOUT_MS = 60_000;
 export const SESSION_CLOSE_TIMEOUT_MS = 5_000;
 /** Grace period after sending `session/cancel` before force-rejecting an in-flight `session/prompt`, ensuring user Stop settles promptly even if `agy` is wedged. */
 export const CANCEL_GRACE_TIMEOUT_MS = 5_000;
-/** Idle eviction delay for `AcpBridgePool` when `activeTurns === 0`; keeps a warm `agy acp` process across back-and-forth turns while freeing RAM and Buzz's 64-process cap when unused (never interrupts active turns or loses persisted sessions). */
+/** Idle eviction delay for `AcpBridgePool` when `activeTurns === 0`; keeps a warm `agy acp` process across back-and-forth turns while freeing RAM and Buzz's 96-process cap when unused (never interrupts active turns or loses persisted sessions). */
 export const IDLE_FRONT_PROCESS_TIMEOUT_MS = 15 * 60_000;
 export const STDERR_RING_BUFFER_LIMIT = 4_000;
 const MAX_STDOUT_LINE_BUFFER_BYTES = 4 * 1024 * 1024;
@@ -156,6 +156,16 @@ export const AUTH_REQUIRED_ERROR_CODE = -32000;
 export const AUTH_REQUIRED_GUIDANCE =
   "Authentication required — sign in with `agy` or `agy acp --login` in your terminal (or set `GEMINI_API_KEY`). Buzz offers to resume interrupted requests once Antigravity is signed back in.";
 
+export function formatLimitStopError(stopReason: string | undefined): string | undefined {
+  if (stopReason === "max_tokens") {
+    return "Antigravity stopped after reaching its output token limit";
+  }
+  if (stopReason === "max_turn_requests") {
+    return "Antigravity stopped after reaching its turn limit";
+  }
+  return undefined;
+}
+
 export function isAuthRequiredError(error: unknown): boolean {
   return error instanceof AcpRpcError && error.code === AUTH_REQUIRED_ERROR_CODE;
 }
@@ -244,6 +254,7 @@ export class AcpClient {
       useMise?: boolean;
       readOnly?: boolean;
       signal?: AbortSignal;
+      makeRoom?: Readonly<{ signal: AbortSignal }>;
     }>,
   ): Promise<AcpClient> {
     if (typeof host.spawn !== "function") {
@@ -277,6 +288,7 @@ export class AcpClient {
     const spawnOptions = {
       args,
       ...(options.cwd ? { cwd: options.cwd } : {}),
+      ...(options.makeRoom ? { makeRoom: options.makeRoom } : {}),
       env: STRIPPED_BUZZ_ENV,
       onStdout: (chunk: string) => {
         if (clientRef) {
@@ -933,6 +945,7 @@ type ManagedFrontProcess = {
   homeWorkspace?: string;
   additionalDirsKey: string;
   createdAt: number;
+  lastUsedAt: number;
   ready: Promise<AcpClient>;
   client?: AcpClient;
   activeTurns: number;
@@ -949,6 +962,7 @@ export type FrontProcessLease = Readonly<{
 export type AcpBridgeAcquireOptions = Readonly<{
   homeWorkspace?: string;
   additionalDirs?: readonly string[];
+  makeRoom?: Readonly<{ signal: AbortSignal }>;
 }>;
 
 function normalizeAdditionalDirs(
@@ -1074,6 +1088,7 @@ export class AcpBridgePool {
         throw new Error(DISPOSED_RUNTIME_ERROR);
       }
 
+      const now = Date.now();
       const created: ManagedFrontProcess = {
         poolKey,
         agentKey,
@@ -1081,7 +1096,8 @@ export class AcpBridgePool {
         includeDefaultCustomizations,
         homeWorkspace,
         additionalDirsKey,
-        createdAt: Date.now(),
+        createdAt: now,
+        lastUsedAt: now,
         ready: Promise.resolve(undefined as unknown as AcpClient),
         activeTurns: 0,
         draining: false,
@@ -1094,6 +1110,7 @@ export class AcpBridgePool {
           includeDefaultCustomizations,
           cwd,
           ...(normalizedDirs.length > 0 ? { additionalDirs: normalizedDirs } : {}),
+          ...(options?.makeRoom ? { makeRoom: options.makeRoom } : {}),
           useMise: true,
         });
         try {
@@ -1126,6 +1143,7 @@ export class AcpBridgePool {
       clearTimeout(entry.idleTimer);
       entry.idleTimer = undefined;
     }
+    entry.lastUsedAt = Date.now();
     entry.activeTurns += 1;
 
     let client: AcpClient;
@@ -1149,6 +1167,7 @@ export class AcpBridgePool {
       release: () => {
         if (released) return;
         released = true;
+        targetEntry.lastUsedAt = Date.now();
         targetEntry.activeTurns = Math.max(0, targetEntry.activeTurns - 1);
         if (targetEntry.disposed || this.disposed) return;
         if (targetEntry.draining) {
@@ -1171,6 +1190,27 @@ export class AcpBridgePool {
         }
       },
     };
+  }
+
+  async stopIdlest(): Promise<boolean> {
+    if (this.disposed) return false;
+    let idlest: ManagedFrontProcess | undefined;
+    for (const entry of this.entries.values()) {
+      if (
+        entry.disposed ||
+        entry.draining ||
+        entry.activeTurns > 0 ||
+        !entry.client
+      ) {
+        continue;
+      }
+      if (!idlest || entry.lastUsedAt < idlest.lastUsedAt) {
+        idlest = entry;
+      }
+    }
+    if (!idlest) return false;
+    await this.forceKillEntry(idlest);
+    return true;
   }
 
   async recycle(agentKey: string): Promise<void> {

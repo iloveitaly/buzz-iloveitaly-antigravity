@@ -10,7 +10,7 @@
 
 Core goals:
 - **One plugin, many specialized agents:** Install the plugin once and spin up as many distinct Buzz agents as needed, each anchored to its own local working directory (`pwd`) and `AGENTS.md` persona/instructions.
-- **Native Buzz ergonomics:** Agents feel like built-in Buzz agents—supporting channels, threads, DMs, Solo chats, live activity bubbles, transcripts, usage & today's spend reporting, session controls, composer completions, automatic update notices, and Buzz 1.0.21 native design-system controls.
+- **Native Buzz ergonomics:** Agents feel like built-in Buzz agents—supporting channels, threads, DMs, Solo chats, live activity bubbles, transcripts, usage & today's spend reporting, session controls, composer completions, automatic update notices, and Buzz 1.0.23 native design-system controls.
 - **Local-first control & transparency:** Everything runs locally via the user's signed-in Antigravity CLI without storing API keys in Buzz, and users always have clear visibility into what each agent is doing.
 
 ---
@@ -20,7 +20,7 @@ Core goals:
 ### Multi-Workspace & `AGENTS.md`-Driven Personas
 - Each agent is configured with its own local workspace directory (`pwd`) during creation or in **Settings → Runtime**.
 - Live `AGENTS.md` detection and preview confirms that an agent is pointed at the right folder before or after saving.
-- Individual conversations can optionally be assigned their own conversation folder (such as a separate git worktree), allowing multiple branches/worktrees to stay active side by side under one agent.
+- Individual conversations can optionally be assigned their own conversation folder (such as a separate git worktree), allowing multiple branches/worktrees to stay active side by side under one agent. When a workflow or message opts into missing-folder recovery after a worktree is cleaned up, the turn falls back cleanly to a fresh session in the agent's primary workspace without disturbing the original folder's saved session.
 
 ### Prompt & Customization Isolation
 - **Minimal Buzz prompt (opt-in):** Strips Buzz's full default persona/prompt scaffolding down to minimal identity and messaging routing so `<pwd>/AGENTS.md` fully owns how the agent behaves.
@@ -35,6 +35,8 @@ Core goals:
 - Supports Buzz's native session controls: **Stop** (interrupt active or queued work, including from another device or the end-of-chat typing bubble), **New session** (start fresh without deleting chat history), and **Compact** (compress long-running context).
 - Provides a per-agent **Activity** view showing live and historical turns per conversation, with clickable conversation links inside transcripts and isolated activity lookup for routed subthread invocations.
 - Reports per-session token usage (for both conversations and standalone watch/timer runs) to Buzz's Usage view and the composer's **Today** spend indicator whenever Antigravity reports token counts, without spawning background processes.
+- Cooperates with Buzz's shared process limit by automatically releasing the longest-idle Antigravity session when another waited-on turn needs room, and asking idle sessions to yield when starting a user-requested turn.
+- Retains full private-chat sidebar workspace tools in DMs and private Solo chats, and clearly surfaces output-token or turn-limit stops when a turn ends before posting a reply.
 - Long detailed replies from Antigravity agents expand in full by default in conversations so users can read them immediately without clicking "Show more" (while still honoring manual folding).
 - Recovers cleanly from expired local Antigravity sign-ins: surfaces sign-in guidance, keeps the interrupted request so Buzz offers to resume it (or resumes it automatically when auto-resume is enabled) once the user signs back in and returns to Buzz, and refreshes the agent session without requiring a Buzz restart.
 - Supports Buzz **watches** and **timers** as isolated standalone turns that do not interfere with ongoing chat conversations.
@@ -91,6 +93,6 @@ Core goals:
 
 ## 4. Non-Goals & Boundaries
 
-- **Desktop-local only:** This plugin runs the user's local `agy` CLI (optimized for Buzz Desktop 1.0.21+ with graceful fallbacks on older hosts) and does not target web-only or hosted execution environments.
+- **Desktop-local only:** This plugin runs the user's local `agy` CLI (optimized for Buzz Desktop 1.0.23+ with graceful fallbacks on older hosts) and does not target web-only or hosted execution environments.
 - **No credential storage:** Buzz never collects or stores Antigravity or Gemini API keys; authentication lives with the user's local CLI environment.
 - **No protected-agent containment claim:** Because Antigravity executes as an external local harness, it refuses Buzz's native protected-agent mode rather than offering weak or misleading containment.

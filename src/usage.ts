@@ -165,12 +165,14 @@ function parseObservation(value: unknown): UsageObservation | undefined {
   if (at === undefined || !model || !isRecord(value.tokens)) return undefined;
 
   const input = nonNegativeNumber(value.tokens.input);
+  const prompt = nonNegativeNumber(value.tokens.prompt);
   const output = nonNegativeNumber(value.tokens.output);
   const cacheRead = nonNegativeNumber(value.tokens.cacheRead);
   const cacheWrite = nonNegativeNumber(value.tokens.cacheWrite);
   const cacheWrite1h = nonNegativeNumber(value.tokens.cacheWrite1h);
   if (
     input === undefined &&
+    prompt === undefined &&
     output === undefined &&
     cacheRead === undefined &&
     cacheWrite === undefined &&
@@ -181,6 +183,7 @@ function parseObservation(value: unknown): UsageObservation | undefined {
 
   const tokens: TokenCounts = Object.freeze({
     ...(input !== undefined ? { input } : {}),
+    ...(prompt !== undefined ? { prompt } : {}),
     ...(output !== undefined ? { output } : {}),
     ...(cacheRead !== undefined ? { cacheRead } : {}),
     ...(cacheWrite !== undefined ? { cacheWrite } : {}),

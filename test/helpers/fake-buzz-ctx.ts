@@ -141,10 +141,13 @@ export type FakeBuzzContextOptions = {
   desktop?: boolean;
   capabilities?: {
     spawn?: boolean;
+    onProcessLimit?: boolean;
     serveMcp?: boolean;
     readFile?: boolean;
     listFiles?: boolean;
     resolveDirectory?: boolean;
+    probeDirectory?: boolean;
+    resolveConversationFolder?: boolean;
     ui?: boolean;
     ui14?: boolean;
     transcriptUi?: boolean;
@@ -199,8 +202,15 @@ export type FakeBuzzHarness = {
     conversation?: HarnessConversation;
   }>;
   toolsOptionsCalls: Array<
-    Readonly<{ read?: (path: string) => Promise<Uint8Array>; contextTokens?: () => number | undefined }> | undefined
+    | Readonly<{
+        read?: (path: string) => Promise<Uint8Array>;
+        workspaceAccess?: true;
+        contextTokens?: () => number | undefined;
+      }>
+    | undefined
   >;
+  processLimitCallbacks: Set<() => Promise<boolean>>;
+  probeDirectoryCalls: string[];
   conversationFolders: Map<string, string>;
   replies: ReplyRecord[];
   restoredPrompts: string[];
@@ -212,10 +222,14 @@ export function createFakeBuzzContext(options: FakeBuzzContextOptions = {}): Fak
   const isDesktop = options.desktop ?? true;
   const caps = {
     spawn: options.capabilities?.spawn ?? isDesktop,
+    onProcessLimit: options.capabilities?.onProcessLimit ?? isDesktop,
     serveMcp: options.capabilities?.serveMcp ?? isDesktop,
     readFile: options.capabilities?.readFile ?? isDesktop,
     listFiles: options.capabilities?.listFiles ?? Boolean(options.onListFiles),
     resolveDirectory: options.capabilities?.resolveDirectory ?? isDesktop,
+    probeDirectory: options.capabilities?.probeDirectory ?? isDesktop,
+    resolveConversationFolder:
+      options.capabilities?.resolveConversationFolder ?? Boolean(options.harnessOverrides?.resolveConversationFolder),
     ui: options.capabilities?.ui ?? true,
     ui14: options.capabilities?.ui14 ?? false,
     transcriptUi: options.capabilities?.transcriptUi ?? true,
@@ -260,6 +274,8 @@ export function createFakeBuzzContext(options: FakeBuzzContextOptions = {}): Fak
   const mcpServers: FakeMcpServerRecord[] = [];
   const readFileCalls: ReadFileRecord[] = [];
   const resolveDirectoryCalls: ResolveDirectoryRecord[] = [];
+  const probeDirectoryCalls: string[] = [];
+  const processLimitCallbacks = new Set<() => Promise<boolean>>();
   const runCommandCalls: Array<{ id: string; input?: string }> = [];
   const systemPromptCalls: FakeBuzzHarness["systemPromptCalls"] = [];
   const toolsOptionsCalls: FakeBuzzHarness["toolsOptionsCalls"] = [];
@@ -308,6 +324,15 @@ export function createFakeBuzzContext(options: FakeBuzzContextOptions = {}): Fak
             });
       spawns.push({ id, options: spawnOptions, peer });
       return peer;
+    };
+  }
+
+  if (caps.onProcessLimit) {
+    host.onProcessLimit = (stopIdle) => {
+      processLimitCallbacks.add(stopIdle);
+      return () => {
+        processLimitCallbacks.delete(stopIdle);
+      };
     };
   }
 
@@ -386,6 +411,22 @@ export function createFakeBuzzContext(options: FakeBuzzContextOptions = {}): Fak
       }
       if (existingDirs && resolveOptions?.create !== false) {
         existingDirs.add(expanded);
+      }
+      return expanded;
+    };
+  }
+
+  if (caps.probeDirectory) {
+    host.probeDirectory = async (dirPath) => {
+      probeDirectoryCalls.push(dirPath);
+      const expanded =
+        dirPath === "~"
+          ? homeDir
+          : dirPath.startsWith("~/")
+            ? `${homeDir}/${dirPath.slice(2)}`
+            : dirPath;
+      if (existingDirs && !existingDirs.has(expanded)) {
+        return null;
       }
       return expanded;
     };
@@ -512,6 +553,11 @@ export function createFakeBuzzContext(options: FakeBuzzContextOptions = {}): Fak
     reply: async (agent, conversation, text, replyOptions) => {
       replies.push({ agent, conversation, text, options: replyOptions });
     },
+    ...(caps.resolveConversationFolder
+      ? {
+          resolveConversationFolder: async () => undefined,
+        }
+      : {}),
     ...options.harnessOverrides,
   };
 
@@ -766,6 +812,8 @@ export function createFakeBuzzContext(options: FakeBuzzContextOptions = {}): Fak
     },
     readFileCalls,
     resolveDirectoryCalls,
+    probeDirectoryCalls,
+    processLimitCallbacks,
     runCommandCalls,
     systemPromptCalls,
     toolsOptionsCalls,

@@ -1,5 +1,5 @@
 // Vendored type-only @buzz/author contract extracted from block/buzz-app
-// (corresponding to Buzz Desktop 1.0.21).
+// (corresponding to Buzz Desktop 1.0.23).
 // Runtime capabilities come from the injected Cordis `ctx`; never import
 // `@buzz/author` or `react` at runtime.
 
@@ -34,6 +34,8 @@ declare module "@buzz/author" {
     args?: readonly string[];
     /** Run the copy the app ships, never one on PATH. */
     bundled?: boolean;
+    /** The process runs a local agent and may pass `secrets: ["agent-env"]`. */
+    agentEnv?: boolean;
     artifact?: Readonly<{
       path: string;
       sha256: string;
@@ -73,6 +75,8 @@ declare module "@buzz/author" {
     webhookGateway?: boolean;
     deviceSettingWrites?: boolean;
     agentInstructionReads?: boolean;
+    /** Derived from an approved `host.processes[].agentEnv` grant in the manifest. */
+    agentEnv?: boolean;
   }>;
 
   export type PluginManifest = Readonly<{
@@ -156,7 +160,9 @@ declare module "@buzz/author" {
     protection?: ProcessProtection;
     agentCredential?: boolean;
     protectedAgent?: Readonly<{ pubkey: string; relay: string }>;
-    secrets?: readonly "anthropic-api-key"[];
+    secrets?: readonly ("anthropic-api-key" | "agent-env")[];
+    envAgent?: string;
+    makeRoom?: Readonly<{ signal: AbortSignal }>;
     onStdout?(data: string): void;
     onStderr?(data: string): void;
   }>;
@@ -205,11 +211,39 @@ declare module "@buzz/author" {
     fileId: string;
   }>;
 
+  export type HostFilePage = Readonly<{
+    bytes: Uint8Array;
+    size: number;
+    prefixSha256?: string;
+  }>;
+
+  export type HostSavedBytes = Readonly<{
+    path: string;
+    size: number;
+    sha256: string;
+    expiresAt: number;
+    releaseAfterSend?: true;
+  }>;
+
+  export type HostRetrieveFileRequest = Readonly<{
+    url: string;
+    maxBytes: number;
+    timeoutMs?: number;
+  }>;
+
+  export type HostRetrievedFile = Readonly<{
+    status: number;
+    file?: HostSavedBytes;
+    type?: string;
+    location?: string;
+  }>;
+
   export type HostPlatform = Readonly<{ os: string; arch: string }>;
 
   export interface Host {
     runCommand(id: string, input?: string): Promise<string | null>;
     spawn?: (id: string, options?: HostProcessOptions) => Promise<HostProcess>;
+    onProcessLimit?: (stopIdle: () => Promise<boolean>) => () => void;
     serveMcp?: (
       handler: McpHandler,
       options?: HostMcpOptions,
@@ -223,12 +257,22 @@ declare module "@buzz/author" {
       options: Readonly<{ suffix: string }>,
     ) => Promise<readonly HostListedFile[]>;
     stat?: (path: string) => Promise<HostFileStat>;
+    readFilePage?: (
+      path: string,
+      start: number,
+      end: number,
+      verifiedPrefix?: string,
+    ) => Promise<HostFilePage>;
     listEntries?: (dir: string) => Promise<readonly string[]>;
     readLink?: (path: string) => Promise<string | null>;
     resolveDirectory?: (
       path: string,
       options?: Readonly<{ create?: boolean }>,
     ) => Promise<string>;
+    probeDirectory?: (path: string) => Promise<string | null>;
+    retrieveFile?: (
+      input: HostRetrieveFileRequest,
+    ) => Promise<HostRetrievedFile>;
     platform?: () => Promise<HostPlatform>;
     request(input: HostRequest): Promise<HostResponse>;
     secrets?: HostSecrets;
@@ -674,6 +718,22 @@ declare module "@buzz/author" {
     restore(): void;
   }>;
 
+  export type TurnFolderErrorCode =
+    | "assigned-folder-unavailable"
+    | "fallback-workspace-unavailable"
+    | "fallback-target-changed"
+    | "fallback-session-unavailable";
+
+  export type TurnFolder = Readonly<{
+    cwd: string;
+    home?: string;
+    fallback?: true;
+  }>;
+
+  export type ConversationFolderFallback = Readonly<{
+    folder?: TurnFolder;
+  }>;
+
   export type HarnessKit = Readonly<{
     conversation(
       delivery: Delivery,
@@ -701,14 +761,24 @@ declare module "@buzz/author" {
       conversation?: HarnessConversation,
       options?: Readonly<{
         read?(path: string): Promise<Uint8Array>;
+        workspaceAccess?: true;
         contextTokens?: () => number | undefined;
       }>,
     ): McpHandler;
+    resolveConversationFolder?(
+      delivery: Delivery,
+      conversation: HarnessConversation,
+      options: Readonly<{
+        assigned?: string;
+        workspace: string;
+        probe: (path: string) => Promise<string | null>;
+      }>,
+    ): Promise<ConversationFolderFallback | undefined>;
     reply(
       agent: AgentHandle,
       conversation: HarnessConversation,
       text: string,
-      options?: Readonly<{ notifyOwner?: boolean }>,
+      options?: Readonly<{ notifyOwner?: boolean; modelUnavailable?: string }>,
     ): Promise<void>;
   }>;
 
@@ -827,8 +897,6 @@ declare module "@buzz/author" {
     name: string;
     owner: string;
     isRoutedSubthread?(channel: string, root: string): boolean;
-    /** @deprecated Use `isRoutedSubthread`; kept for plugins written against older hosts. */
-    isTaskThread?(channel: string, root: string): boolean;
     quietOwnerMentions?(
       channel: string,
       root?: string,
@@ -901,7 +969,9 @@ declare module "@buzz/author" {
   export type TurnResult = Readonly<{
     ok: boolean;
     error?: string;
+    errorCode?: TurnFolderErrorCode;
     signedOut?: boolean;
+    connectionLost?: boolean;
   }>;
 
   export type Delivery<Config = unknown> = Readonly<{
@@ -1005,6 +1075,7 @@ declare module "@buzz/author" {
 
   export type TokenCounts = Readonly<{
     input?: number;
+    prompt?: number;
     output?: number;
     cacheRead?: number;
     cacheWrite?: number;
@@ -1107,9 +1178,14 @@ declare module "@buzz/author" {
     sessionControls?: SessionControls<Config>;
     usage?(
       agent: Agent<Config>,
-      since: number,
-      signal: AbortSignal,
+      options: Readonly<{
+        since: number;
+        signal: AbortSignal;
+        partial?: (sessions: readonly SessionUsage[]) => void;
+        waiting?: boolean;
+      }>,
     ): Promise<readonly SessionUsage[]>;
+    usageDays?: number;
     syncedSettings?: Readonly<{
       schema: SettingsSchema;
       withSynced(
@@ -1119,6 +1195,7 @@ declare module "@buzz/author" {
     }>;
     invocationRouting?: true;
     conversationFolders?: true;
+    turnFolderFallback?: true;
     conversationSections?: true;
     notes?: true;
     skillFolders?: readonly string[];
@@ -1151,6 +1228,7 @@ declare module "@buzz/author" {
     running: readonly Agent[];
     interrupted: readonly Agent[];
     resumedAutomatically?: boolean;
+    agentsRead?: boolean;
     error?: string;
   }>;
 
@@ -1208,6 +1286,7 @@ declare module "@buzz/author" {
     isWorking?(): boolean;
     subscribeWorking?(listener: () => void): () => void;
     interruptedBySignIn?(agent: Agent): boolean;
+    interruptedByConnection?(agent: Agent): boolean;
     readonly instructionReads?: true;
     instructionBlocks?(
       pubkey: string,
@@ -1349,11 +1428,40 @@ declare module "@buzz/author" {
     ): true | undefined;
   }>;
 
+  export type OutgoingTitlePolicy = Readonly<{
+    id: string;
+    requestTitle(
+      context: Readonly<{
+        scope: string;
+        channelId: string;
+        viewer: string;
+        recipients: readonly string[];
+      }>,
+    ): boolean;
+  }>;
+
+  export type ThreadBroadcastPolicy = Readonly<{
+    id: string;
+    hide(
+      context: Readonly<{
+        channelId: string;
+        threadRootId: string;
+        hasOtherHuman: boolean;
+      }>,
+    ): boolean;
+    subscribe(listener: () => void): () => void;
+  }>;
+
   export type Conversation = Readonly<{
     readonly sendTools?: true;
+    readonly minimizedMessages?: true;
+    readonly messagePreviews?: true;
+    readonly composerRecipientSets?: true;
     registerCompletion(provider: ComposerCompletion): void;
     registerTool?(tool: ComposerTool): void;
     registerDetailsPolicy?(policy: DetailsPolicy): void;
+    registerOutgoingTitlePolicy?(policy: OutgoingTitlePolicy): void;
+    registerThreadBroadcastPolicy?(policy: ThreadBroadcastPolicy): void;
   }>;
 
   // ---------------------------------------------------------------------------

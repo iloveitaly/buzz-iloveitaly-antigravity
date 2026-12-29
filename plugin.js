@@ -65,7 +65,7 @@ var LIFECYCLE_RPC_TIMEOUT_MS = 6e4;
 var SESSION_CLOSE_TIMEOUT_MS = 5e3;
 /** Grace period after sending `session/cancel` before force-rejecting an in-flight `session/prompt`, ensuring user Stop settles promptly even if `agy` is wedged. */
 var CANCEL_GRACE_TIMEOUT_MS = 5e3;
-/** Idle eviction delay for `AcpBridgePool` when `activeTurns === 0`; keeps a warm `agy acp` process across back-and-forth turns while freeing RAM and Buzz's 64-process cap when unused (never interrupts active turns or loses persisted sessions). */
+/** Idle eviction delay for `AcpBridgePool` when `activeTurns === 0`; keeps a warm `agy acp` process across back-and-forth turns while freeing RAM and Buzz's 96-process cap when unused (never interrupts active turns or loses persisted sessions). */
 var IDLE_FRONT_PROCESS_TIMEOUT_MS = 9e5;
 var MAX_STDOUT_LINE_BUFFER_BYTES = 4194304;
 var STRIPPED_BUZZ_ENV = {
@@ -113,6 +113,10 @@ function choosePermissionOption(options) {
 	return options.find((o) => o.kind === "allow_once" || o.optionId === "allow_once") ?? options.find((o) => o.kind === "allow_always" || o.optionId === "allow_always") ?? options.find((o) => typeof o.kind === "string" && o.kind.startsWith("allow"));
 }
 var AUTH_REQUIRED_GUIDANCE = "Authentication required — sign in with `agy` or `agy acp --login` in your terminal (or set `GEMINI_API_KEY`). Buzz offers to resume interrupted requests once Antigravity is signed back in.";
+function formatLimitStopError(stopReason) {
+	if (stopReason === "max_tokens") return "Antigravity stopped after reaching its output token limit";
+	if (stopReason === "max_turn_requests") return "Antigravity stopped after reaching its turn limit";
+}
 function isAuthRequiredError(error) {
 	return error instanceof AcpRpcError && error.code === -32e3;
 }
@@ -191,6 +195,7 @@ var AcpClient = class AcpClient {
 		const spawnOptions = {
 			args,
 			...options.cwd ? { cwd: options.cwd } : {},
+			...options.makeRoom ? { makeRoom: options.makeRoom } : {},
 			env: STRIPPED_BUZZ_ENV,
 			onStdout: (chunk) => {
 				if (clientRef) clientRef.handleStdout(chunk);
@@ -676,6 +681,7 @@ var AcpBridgePool = class {
 			const excessCount = idleForAgent.length - 3;
 			if (excessCount > 0) await Promise.all(idleForAgent.slice(0, excessCount).map((stale) => this.forceKillEntry(stale)));
 			if (this.disposed) throw new Error(DISPOSED_RUNTIME_ERROR);
+			const now = Date.now();
 			const created = {
 				poolKey,
 				agentKey,
@@ -683,7 +689,8 @@ var AcpBridgePool = class {
 				includeDefaultCustomizations,
 				homeWorkspace,
 				additionalDirsKey,
-				createdAt: Date.now(),
+				createdAt: now,
+				lastUsedAt: now,
 				ready: Promise.resolve(void 0),
 				activeTurns: 0,
 				draining: false,
@@ -695,6 +702,7 @@ var AcpBridgePool = class {
 					includeDefaultCustomizations,
 					cwd,
 					...normalizedDirs.length > 0 ? { additionalDirs: normalizedDirs } : {},
+					...options?.makeRoom ? { makeRoom: options.makeRoom } : {},
 					useMise: true
 				});
 				try {
@@ -721,6 +729,7 @@ var AcpBridgePool = class {
 			clearTimeout(entry.idleTimer);
 			entry.idleTimer = void 0;
 		}
+		entry.lastUsedAt = Date.now();
 		entry.activeTurns += 1;
 		let client;
 		try {
@@ -738,6 +747,7 @@ var AcpBridgePool = class {
 			release: () => {
 				if (released) return;
 				released = true;
+				targetEntry.lastUsedAt = Date.now();
 				targetEntry.activeTurns = Math.max(0, targetEntry.activeTurns - 1);
 				if (targetEntry.disposed || this.disposed) return;
 				if (targetEntry.draining) {
@@ -751,6 +761,17 @@ var AcpBridgePool = class {
 				if (targetEntry.activeTurns === 0 && this.entries.get(targetEntry.poolKey) === targetEntry) this.scheduleIdleShutdown(targetEntry);
 			}
 		};
+	}
+	async stopIdlest() {
+		if (this.disposed) return false;
+		let idlest;
+		for (const entry of this.entries.values()) {
+			if (entry.disposed || entry.draining || entry.activeTurns > 0 || !entry.client) continue;
+			if (!idlest || entry.lastUsedAt < idlest.lastUsedAt) idlest = entry;
+		}
+		if (!idlest) return false;
+		await this.forceKillEntry(idlest);
+		return true;
 	}
 	async recycle(agentKey) {
 		const matching = Array.from(this.entries.values()).filter((entry) => entry.agentKey === agentKey);
@@ -2422,6 +2443,7 @@ async function startBuzzMcpSession(ctx, agent, cwd, conversation, options) {
 	const allowHostRead = options?.sandbox === false && typeof ctx.host.readFile === "function";
 	const toolsOptions = {};
 	if (allowHostRead) toolsOptions.read = (filePath) => ctx.host.readFile(validateWorkspaceRelativePath(filePath), { cwd });
+	if (conversation) toolsOptions.workspaceAccess = true;
 	if (options?.contextTokens) toolsOptions.contextTokens = options.contextTokens;
 	const tracker = wrapBuzzMcpHandler(ctx.agents.harness.tools(agent, conversation, Object.keys(toolsOptions).length > 0 ? toolsOptions : void 0), options?.onToolCall);
 	let server = await ctx.host.serveMcp(tracker.handler);
@@ -2987,13 +3009,15 @@ function parseObservation(value) {
 	const model = typeof value.model === "string" && value.model.trim() ? value.model.trim() : "";
 	if (at === void 0 || !model || !isRecord(value.tokens)) return void 0;
 	const input = nonNegativeNumber(value.tokens.input);
+	const prompt = nonNegativeNumber(value.tokens.prompt);
 	const output = nonNegativeNumber(value.tokens.output);
 	const cacheRead = nonNegativeNumber(value.tokens.cacheRead);
 	const cacheWrite = nonNegativeNumber(value.tokens.cacheWrite);
 	const cacheWrite1h = nonNegativeNumber(value.tokens.cacheWrite1h);
-	if (input === void 0 && output === void 0 && cacheRead === void 0 && cacheWrite === void 0 && cacheWrite1h === void 0) return;
+	if (input === void 0 && prompt === void 0 && output === void 0 && cacheRead === void 0 && cacheWrite === void 0 && cacheWrite1h === void 0) return;
 	const tokens = Object.freeze({
 		...input !== void 0 ? { input } : {},
+		...prompt !== void 0 ? { prompt } : {},
 		...output !== void 0 ? { output } : {},
 		...cacheRead !== void 0 ? { cacheRead } : {},
 		...cacheWrite !== void 0 ? { cacheWrite } : {},
@@ -3397,6 +3421,15 @@ async function executeStandaloneTurn(deps, turn) {
 			outcome = "stopped";
 			return { ok: true };
 		}
+		const limitError = !mcpSession.tracker.hasAnswered() ? formatLimitStopError(stopReason) : void 0;
+		if (limitError) {
+			outcome = "error";
+			errorMessage = limitError;
+			return {
+				ok: false,
+				error: limitError
+			};
+		}
 		outcome = "completed";
 		return { ok: true };
 	} catch (err) {
@@ -3782,7 +3815,7 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 				conversation
 			});
 			const existingBinding = await bindings.get(delivery.agent.key, conversation.key);
-			const canResume = existingBinding !== void 0 && existingBinding.workspace === cwd;
+			const canResume = !spec.isFolderFallback && existingBinding !== void 0 && existingBinding.workspace === cwd;
 			let latestContextTokens = canResume ? existingBinding?.contextTokens : void 0;
 			if (!delivery.model?.trim() && typeof delivery.route === "function") {
 				const routePick = await delivery.route();
@@ -3847,10 +3880,14 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 				releaseSlotOnAbortOrFailure();
 				return;
 			}
-			lease = await bridgePool.acquire(delivery.agent.key, config.sandbox, cwd, config.includeDefaultCustomizations, hasConversationFolder && agentWorkspace !== cwd ? {
-				homeWorkspace: agentWorkspace,
-				additionalDirs: [agentWorkspace]
-			} : void 0);
+			const acquireOptions = {
+				...hasConversationFolder && agentWorkspace !== cwd ? {
+					homeWorkspace: agentWorkspace,
+					additionalDirs: [agentWorkspace]
+				} : {},
+				...delivery.trigger.type === "mention" ? { makeRoom: { signal: delivery.signal } } : {}
+			};
+			lease = await bridgePool.acquire(delivery.agent.key, config.sandbox, cwd, config.includeDefaultCustomizations, Object.keys(acquireOptions).length > 0 ? acquireOptions : void 0);
 			const client = lease.client;
 			let opened;
 			let resumedSession = false;
@@ -4139,25 +4176,33 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 							error: promptError instanceof Error ? promptError.message : String(promptError)
 						};
 					} else {
-						if (hasMentionTrigger && !mcpTracker.hasAnswered()) {
-							const replyText = activity.getAssistantText().trim();
-							if (replyText.length > 0) {
-								const agentProxy = new Proxy(currentDelivery.agent, { get(target, prop) {
-									if (prop === "publish") return async (...args) => {
-										const ev = await target.publish(...args);
-										if (ev && typeof ev.id === "string" && /^[0-9a-f]{64}$/.test(ev.id)) fallbackReplyMessageId = ev.id;
-										return ev;
-									};
-									const val = Reflect.get(target, prop, target);
-									return typeof val === "function" ? val.bind(target) : val;
-								} });
-								await kit.reply(agentProxy, currentConversation, replyText);
-								fallbackReplyPosted = replyText;
+						const limitError = !mcpTracker.hasAnswered() ? formatLimitStopError(lastStopReason) : void 0;
+						if (limitError) outcome = {
+							ok: false,
+							error: limitError,
+							limitStop: true
+						};
+						else {
+							if (hasMentionTrigger && !mcpTracker.hasAnswered()) {
+								const replyText = activity.getAssistantText().trim();
+								if (replyText.length > 0) {
+									const agentProxy = new Proxy(currentDelivery.agent, { get(target, prop) {
+										if (prop === "publish") return async (...args) => {
+											const ev = await target.publish(...args);
+											if (ev && typeof ev.id === "string" && /^[0-9a-f]{64}$/.test(ev.id)) fallbackReplyMessageId = ev.id;
+											return ev;
+										};
+										const val = Reflect.get(target, prop, target);
+										return typeof val === "function" ? val.bind(target) : val;
+									} });
+									await kit.reply(agentProxy, currentConversation, replyText);
+									fallbackReplyPosted = replyText;
+								}
 							}
+							outcome = { ok: true };
 						}
-						outcome = { ok: true };
 					}
-					if (outcome.ok && currentAgentRetireGeneration(delivery.agent.key) === turnAgentRetireGeneration && currentBindingGeneration(slot.key) === turnBindingGeneration) await bindings.set(delivery.agent.key, conversation.key, {
+					if (outcome.ok && !spec.isFolderFallback && currentAgentRetireGeneration(delivery.agent.key) === turnAgentRetireGeneration && currentBindingGeneration(slot.key) === turnBindingGeneration) await bindings.set(delivery.agent.key, conversation.key, {
 						sessionId: currentSessionId,
 						workspace: cwd,
 						cursor: latestCursor,
@@ -4236,10 +4281,46 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 			return;
 		}
 		if (!isDesktopHost(ctx)) throw new Error(DESKTOP_HOST_UNAVAILABLE);
-		const { cwd, agentWorkspace, hasConversationFolder } = await resolveConversationWorkspaces(ctx, delivery.agent.key, {
+		const place = {
 			channelId: conversation.channel,
 			...conversation.root ? { root: conversation.root } : {}
-		}, config.workspace);
+		};
+		let cwd;
+		let agentWorkspace;
+		let hasConversationFolder;
+		let disableSteer = false;
+		let isFolderFallback = false;
+		const assignedFolder = typeof ctx.agents.conversationFolder === "function" ? ctx.agents.conversationFolder(delivery.agent.key, place)?.trim() || void 0 : void 0;
+		const folderFallback = typeof kit.resolveConversationFolder === "function" && typeof ctx.host?.probeDirectory === "function" ? await kit.resolveConversationFolder(delivery, conversation, {
+			...assignedFolder ? { assigned: assignedFolder } : {},
+			workspace: config.workspace,
+			probe: (targetPath) => ctx.host.probeDirectory(targetPath)
+		}) : void 0;
+		if (folderFallback !== void 0) {
+			disableSteer = true;
+			if (folderFallback.folder) {
+				if (folderFallback.folder.fallback) {
+					cwd = folderFallback.folder.cwd;
+					agentWorkspace = folderFallback.folder.cwd;
+					hasConversationFolder = false;
+					isFolderFallback = true;
+				} else {
+					cwd = folderFallback.folder.cwd;
+					agentWorkspace = await resolveWorkspaceDir(ctx.host, folderFallback.folder.home ?? config.workspace, { create: true });
+					hasConversationFolder = true;
+				}
+			} else {
+				const resolved = await resolveConversationWorkspaces(ctx, delivery.agent.key, place, config.workspace);
+				cwd = resolved.cwd;
+				agentWorkspace = resolved.agentWorkspace;
+				hasConversationFolder = resolved.hasConversationFolder;
+			}
+		} else {
+			const resolved = await resolveConversationWorkspaces(ctx, delivery.agent.key, place, config.workspace);
+			cwd = resolved.cwd;
+			agentWorkspace = resolved.agentWorkspace;
+			hasConversationFolder = resolved.hasConversationFolder;
+		}
 		const providerDefaults = getProviderDefaults?.();
 		const deliveryModel = delivery.model?.trim() || "";
 		const deliveryEffort = delivery.effort?.trim() || "";
@@ -4286,6 +4367,7 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 					cwd,
 					agentWorkspace,
 					hasConversationFolder,
+					...isFolderFallback ? { isFolderFallback: true } : {},
 					stickyModel: resolvedModels.stickyModel,
 					stickyEffort: resolvedModels.stickyEffort,
 					desiredModel: resolvedModels.desiredModel,
@@ -4295,7 +4377,7 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 				return;
 			}
 			if (isOwnerMention && deliveryThreadRootId && !consumedQueueToggle) consumedQueueToggle = consumeQueuedNext?.(conversation.channel, deliveryThreadRootId) === true;
-			const forceQueue = consumedQueueToggle || shouldQueueDelivery(delivery);
+			const forceQueue = disableSteer || consumedQueueToggle || shouldQueueDelivery(delivery);
 			const routeSteerMatches = typeof delivery.route === "function" && !deliveryModel && !deliveryEffort;
 			const steerModels = resolveTurnModelAndEffort({
 				deliveryModel,
@@ -4344,6 +4426,7 @@ function createHarnessRunner(ctx, bridgePool = new AcpBridgePool(ctx.host), tran
 				cwd,
 				agentWorkspace,
 				hasConversationFolder,
+				...isFolderFallback ? { isFolderFallback: true } : {},
 				stickyModel: queuedModels.stickyModel,
 				stickyEffort: queuedModels.stickyEffort,
 				desiredModel: queuedModels.desiredModel,
@@ -7833,7 +7916,9 @@ function apply(ctx) {
 			return ctx.agents.find(message.authorId)?.type === "com.iloveitaly.antigravity/antigravity" ? true : void 0;
 		}
 	});
+	const unregisterProcessLimit = ctx.host.onProcessLimit?.(() => bridgePool.stopIdlest());
 	ctx.effect(() => () => {
+		unregisterProcessLimit?.();
 		queueToggle.dispose();
 		sopsCompletion.dispose();
 		uiViews.dispose();
@@ -7849,6 +7934,7 @@ function apply(ctx) {
 			...rest
 		}, /* @__PURE__ */ React.createElement("path", { d: "M175.277 181.636C185.19 189.071 200.06 184.115 186.429 170.484C145.536 130.83 154.211 21.7824 103.404 21.7824C52.5979 21.7824 61.2722 130.83 20.3793 170.484C5.50915 185.354 21.6185 189.071 31.5319 181.636C69.9464 155.614 67.4681 109.764 103.404 109.764C139.34 109.764 136.862 155.614 175.277 181.636Z" }));
 	}
+	const supportsTurnFolderFallback = typeof ctx.agents.harness?.resolveConversationFolder === "function" && typeof ctx.host?.probeDirectory === "function";
 	ctx.agents.register({
 		id: "antigravity",
 		title: "Antigravity",
@@ -7860,6 +7946,7 @@ function apply(ctx) {
 		credentialsRenewed: providerRuntime.credentialsRenewed,
 		invocationRouting: true,
 		conversationFolders: true,
+		...supportsTurnFolderFallback ? { turnFolderFallback: true } : {},
 		conversationSections: true,
 		notes: true,
 		timeoutMs: HANDOVER_TIMEOUT_MS,
@@ -7888,7 +7975,7 @@ function apply(ctx) {
 		createModelReportsReadiness: true,
 		CreateThinking: uiViews.CreateThinking,
 		models: (agent) => providerRuntime.models(agent),
-		usage: (agent, since, signal) => usageStore.readUsage(agent.key, since, signal),
+		usage: (agent, options) => usageStore.readUsage(agent.key, options?.since ?? 0, options?.signal ?? new AbortController().signal),
 		tabs: [{
 			id: "settings",
 			title: "Settings",

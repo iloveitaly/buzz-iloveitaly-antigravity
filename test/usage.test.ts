@@ -125,7 +125,10 @@ describe("Buzz 1.0.15 AgentType.usage() reporting", () => {
       });
       assert.deepEqual(res, { ok: true });
 
-      const allSnapshots = await agentType.usage!(agent, 0, new AbortController().signal);
+      const allSnapshots = await agentType.usage!(agent, {
+        since: 0,
+        signal: new AbortController().signal,
+      });
       assert.equal(allSnapshots.length, 2);
 
       const threadUsage = allSnapshots.find((s) => s.channelId === "chan-u");
@@ -151,18 +154,27 @@ describe("Buzz 1.0.15 AgentType.usage() reporting", () => {
 
       // Filtering by future timestamp returns empty without spawning anything
       const spawnsBefore = harness.spawns.length;
-      const none = await agentType.usage!(agent, Date.now() + 60_000, new AbortController().signal);
+      const none = await agentType.usage!(agent, {
+        since: Date.now() + 60_000,
+        signal: new AbortController().signal,
+      });
       assert.equal(none.length, 0);
       assert.equal(harness.spawns.length, spawnsBefore);
 
       // Aborted signal rejects cleanly
       const aborted = new AbortController();
       aborted.abort(new Error("aborted"));
-      await assert.rejects(() => agentType.usage!(agent, 0, aborted.signal), /aborted/);
+      await assert.rejects(
+        () => agentType.usage!(agent, { since: 0, signal: aborted.signal }),
+        /aborted/,
+      );
 
       // retire() clears stored usage for the agent
       await agentType.retire!("agent-1");
-      const afterRetire = await agentType.usage!(agent, 0, new AbortController().signal);
+      const afterRetire = await agentType.usage!(agent, {
+        since: 0,
+        signal: new AbortController().signal,
+      });
       assert.equal(afterRetire.length, 0);
     } finally {
       await harness.dispose();

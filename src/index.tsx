@@ -75,8 +75,13 @@ export function apply(ctx: Context): void {
     });
   }
 
+  const unregisterProcessLimit = ctx.host.onProcessLimit?.(() =>
+    bridgePool.stopIdlest(),
+  );
+
   ctx.effect(
     () => () => {
+      unregisterProcessLimit?.();
       queueToggle.dispose();
       sopsCompletion.dispose();
       uiViews.dispose();
@@ -108,6 +113,10 @@ export function apply(ctx: Context): void {
     );
   }
 
+  const supportsTurnFolderFallback =
+    typeof ctx.agents.harness?.resolveConversationFolder === "function" &&
+    typeof ctx.host?.probeDirectory === "function";
+
   ctx.agents.register<AntigravityConfig>({
     id: "antigravity",
     title: "Antigravity",
@@ -120,6 +129,7 @@ export function apply(ctx: Context): void {
     credentialsRenewed: providerRuntime.credentialsRenewed,
     invocationRouting: true,
     conversationFolders: true,
+    ...(supportsTurnFolderFallback ? { turnFolderFallback: true as const } : {}),
     conversationSections: true,
     notes: true,
     timeoutMs: HANDOVER_TIMEOUT_MS,
@@ -149,7 +159,12 @@ export function apply(ctx: Context): void {
     createModelReportsReadiness: true,
     CreateThinking: uiViews.CreateThinking,
     models: (agent) => providerRuntime.models(agent),
-    usage: (agent, since, signal) => usageStore.readUsage(agent.key, since, signal),
+    usage: (agent, options) =>
+      usageStore.readUsage(
+        agent.key,
+        options?.since ?? 0,
+        options?.signal ?? new AbortController().signal,
+      ),
     tabs: [
       {
         id: "settings",

@@ -35,6 +35,8 @@ const ALLOWED_HOST_KEYS = new Set([
   "publicPages",
   "webhookGateway",
   "deviceSettingWrites",
+  "agentInstructionReads",
+  "agentEnv",
 ]);
 
 describe("Build contract & API v1 manifest", () => {

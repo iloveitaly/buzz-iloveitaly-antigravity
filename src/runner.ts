@@ -7,6 +7,7 @@ import type {
   RelayEvent,
   SessionControls,
   StandaloneTurn,
+  TurnFolderErrorCode,
   TurnResult,
 } from "@buzz/author";
 import {
@@ -15,8 +16,10 @@ import {
   AUTH_REQUIRED_GUIDANCE,
   callWithMetaFallback,
   CANCEL_GRACE_TIMEOUT_MS,
+  formatLimitStopError,
   isAuthRequiredError,
   tryReopenSession,
+  type AcpBridgeAcquireOptions,
   type AcpPromptResult,
   type AcpSessionResult,
   type FrontProcessLease,
@@ -56,6 +59,7 @@ import {
   isDesktopHost,
   isTimeoutAbort,
   resolveConversationWorkspaces,
+  resolveWorkspaceDir,
   slotKeyFor,
 } from "./utils.ts";
 
@@ -63,7 +67,9 @@ export type TurnOutcome = Readonly<{
   ok: boolean;
   stopped?: boolean;
   error?: string;
+  errorCode?: TurnFolderErrorCode;
   signedOut?: boolean;
+  limitStop?: boolean;
 }>;
 
 export type RuntimeConfigChange = Readonly<{
@@ -174,6 +180,7 @@ interface TurnSpec {
   readonly cwd: string;
   readonly agentWorkspace: string;
   readonly hasConversationFolder: boolean;
+  readonly isFolderFallback?: boolean;
   readonly stickyModel: string;
   readonly stickyEffort: string;
   readonly desiredModel: string;
@@ -591,7 +598,10 @@ export function createHarnessRunner(
       });
 
       const existingBinding = await bindings.get(delivery.agent.key, conversation.key);
-      const canResume = existingBinding !== undefined && existingBinding.workspace === cwd;
+      const canResume =
+        !spec.isFolderFallback &&
+        existingBinding !== undefined &&
+        existingBinding.workspace === cwd;
       let latestContextTokens: number | undefined = canResume
         ? existingBinding?.contextTokens
         : undefined;
@@ -678,14 +688,20 @@ export function createHarnessRunner(
         return;
       }
 
+      const acquireOptions: AcpBridgeAcquireOptions = {
+        ...(hasConversationFolder && agentWorkspace !== cwd
+          ? { homeWorkspace: agentWorkspace, additionalDirs: [agentWorkspace] }
+          : {}),
+        ...(delivery.trigger.type === "mention"
+          ? { makeRoom: { signal: delivery.signal } }
+          : {}),
+      };
       lease = await bridgePool.acquire(
         delivery.agent.key,
         config.sandbox,
         cwd,
         config.includeDefaultCustomizations,
-        hasConversationFolder && agentWorkspace !== cwd
-          ? { homeWorkspace: agentWorkspace, additionalDirs: [agentWorkspace] }
-          : undefined,
+        Object.keys(acquireOptions).length > 0 ? acquireOptions : undefined,
       );
       const client = lease.client;
 
@@ -1116,37 +1132,49 @@ export function createHarnessRunner(
               };
             }
           } else {
-            if (hasMentionTrigger && !mcpTracker.hasAnswered()) {
-              const replyText = activity.getAssistantText().trim();
-              if (replyText.length > 0) {
-                const agentProxy = new Proxy(currentDelivery.agent, {
-                  get(target, prop) {
-                    if (prop === "publish") {
-                      return async (...args: Parameters<typeof target.publish>) => {
-                        const ev = await target.publish(...args);
-                        if (ev && typeof ev.id === "string" && /^[0-9a-f]{64}$/.test(ev.id)) {
-                          fallbackReplyMessageId = ev.id;
-                        }
-                        return ev;
-                      };
-                    }
-                    const val = Reflect.get(target, prop, target);
-                    return typeof val === "function" ? val.bind(target) : val;
-                  },
-                });
-                await kit.reply(
-                  agentProxy,
-                  currentConversation,
-                  replyText,
-                );
-                fallbackReplyPosted = replyText;
+            const limitError = !mcpTracker.hasAnswered()
+              ? formatLimitStopError(lastStopReason)
+              : undefined;
+            if (limitError) {
+              outcome = {
+                ok: false,
+                error: limitError,
+                limitStop: true,
+              };
+            } else {
+              if (hasMentionTrigger && !mcpTracker.hasAnswered()) {
+                const replyText = activity.getAssistantText().trim();
+                if (replyText.length > 0) {
+                  const agentProxy = new Proxy(currentDelivery.agent, {
+                    get(target, prop) {
+                      if (prop === "publish") {
+                        return async (...args: Parameters<typeof target.publish>) => {
+                          const ev = await target.publish(...args);
+                          if (ev && typeof ev.id === "string" && /^[0-9a-f]{64}$/.test(ev.id)) {
+                            fallbackReplyMessageId = ev.id;
+                          }
+                          return ev;
+                        };
+                      }
+                      const val = Reflect.get(target, prop, target);
+                      return typeof val === "function" ? val.bind(target) : val;
+                    },
+                  });
+                  await kit.reply(
+                    agentProxy,
+                    currentConversation,
+                    replyText,
+                  );
+                  fallbackReplyPosted = replyText;
+                }
               }
+              outcome = { ok: true };
             }
-            outcome = { ok: true };
           }
 
           if (
             outcome.ok &&
+            !spec.isFolderFallback &&
             currentAgentRetireGeneration(delivery.agent.key) === turnAgentRetireGeneration &&
             currentBindingGeneration(slot.key) === turnBindingGeneration
           ) {
@@ -1253,16 +1281,70 @@ export function createHarnessRunner(
       throw new Error(DESKTOP_HOST_UNAVAILABLE);
     }
 
-    const { cwd, agentWorkspace, hasConversationFolder } =
-      await resolveConversationWorkspaces(
+    const place = {
+      channelId: conversation.channel,
+      ...(conversation.root ? { root: conversation.root } : {}),
+    };
+    let cwd: string;
+    let agentWorkspace: string;
+    let hasConversationFolder: boolean;
+    let disableSteer = false;
+    let isFolderFallback = false;
+
+    const assignedFolder =
+      typeof ctx.agents.conversationFolder === "function"
+        ? ctx.agents.conversationFolder(delivery.agent.key, place)?.trim() || undefined
+        : undefined;
+
+    const folderFallback =
+      typeof kit.resolveConversationFolder === "function" &&
+      typeof ctx.host?.probeDirectory === "function"
+        ? await kit.resolveConversationFolder(delivery, conversation, {
+            ...(assignedFolder ? { assigned: assignedFolder } : {}),
+            workspace: config.workspace,
+            probe: (targetPath) => ctx.host.probeDirectory!(targetPath),
+          })
+        : undefined;
+
+    if (folderFallback !== undefined) {
+      disableSteer = true;
+      if (folderFallback.folder) {
+        if (folderFallback.folder.fallback) {
+          cwd = folderFallback.folder.cwd;
+          agentWorkspace = folderFallback.folder.cwd;
+          hasConversationFolder = false;
+          isFolderFallback = true;
+        } else {
+          cwd = folderFallback.folder.cwd;
+          agentWorkspace = await resolveWorkspaceDir(
+            ctx.host,
+            folderFallback.folder.home ?? config.workspace,
+            { create: true },
+          );
+          hasConversationFolder = true;
+        }
+      } else {
+        const resolved = await resolveConversationWorkspaces(
+          ctx,
+          delivery.agent.key,
+          place,
+          config.workspace,
+        );
+        cwd = resolved.cwd;
+        agentWorkspace = resolved.agentWorkspace;
+        hasConversationFolder = resolved.hasConversationFolder;
+      }
+    } else {
+      const resolved = await resolveConversationWorkspaces(
         ctx,
         delivery.agent.key,
-        {
-          channelId: conversation.channel,
-          ...(conversation.root ? { root: conversation.root } : {}),
-        },
+        place,
         config.workspace,
       );
+      cwd = resolved.cwd;
+      agentWorkspace = resolved.agentWorkspace;
+      hasConversationFolder = resolved.hasConversationFolder;
+    }
 
     const providerDefaults = getProviderDefaults?.();
     const deliveryModel = delivery.model?.trim() || "";
@@ -1327,6 +1409,7 @@ export function createHarnessRunner(
           cwd,
           agentWorkspace,
           hasConversationFolder,
+          ...(isFolderFallback ? { isFolderFallback: true } : {}),
           stickyModel: resolvedModels.stickyModel,
           stickyEffort: resolvedModels.stickyEffort,
           desiredModel: resolvedModels.desiredModel,
@@ -1342,7 +1425,8 @@ export function createHarnessRunner(
           consumeQueuedNext?.(conversation.channel, deliveryThreadRootId) === true;
       }
 
-      const forceQueue = consumedQueueToggle || shouldQueueDelivery(delivery);
+      const forceQueue =
+        disableSteer || consumedQueueToggle || shouldQueueDelivery(delivery);
       const routeSteerMatches =
         typeof delivery.route === "function" && !deliveryModel && !deliveryEffort;
 
@@ -1414,6 +1498,7 @@ export function createHarnessRunner(
         cwd,
         agentWorkspace,
         hasConversationFolder,
+        ...(isFolderFallback ? { isFolderFallback: true } : {}),
         stickyModel: queuedModels.stickyModel,
         stickyEffort: queuedModels.stickyEffort,
         desiredModel: queuedModels.desiredModel,

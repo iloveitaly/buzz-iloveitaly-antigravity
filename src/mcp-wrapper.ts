@@ -172,11 +172,15 @@ export async function startBuzzMcpSession(
   const allowHostRead = options?.sandbox === false && typeof ctx.host.readFile === "function";
   const toolsOptions: {
     read?: (path: string) => Promise<Uint8Array>;
+    workspaceAccess?: true;
     contextTokens?: () => number | undefined;
   } = {};
   if (allowHostRead) {
     toolsOptions.read = (filePath: string) =>
       ctx.host.readFile!(validateWorkspaceRelativePath(filePath), { cwd });
+  }
+  if (conversation) {
+    toolsOptions.workspaceAccess = true;
   }
   if (options?.contextTokens) {
     toolsOptions.contextTokens = options.contextTokens;

@@ -4,6 +4,7 @@ import {
   AUTH_REQUIRED_GUIDANCE,
   callWithMetaFallback,
   CANCEL_GRACE_TIMEOUT_MS,
+  formatLimitStopError,
   isAuthRequiredError,
   type AcpBridgePool,
   type FrontProcessLease,
@@ -371,6 +372,15 @@ export async function executeStandaloneTurn(
     if (cancelRequested || isAborted() || stopReason === "cancelled") {
       outcome = "stopped";
       return { ok: true };
+    }
+
+    const limitError = !mcpSession.tracker.hasAnswered()
+      ? formatLimitStopError(stopReason)
+      : undefined;
+    if (limitError) {
+      outcome = "error";
+      errorMessage = limitError;
+      return { ok: false, error: limitError };
     }
 
     outcome = "completed";
