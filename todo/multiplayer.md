@@ -1,8 +1,7 @@
 # Multiplayer Control (Shared Channels)
 
 Status: **Blocked / Waiting on upstream `block/buzz-app` (PR #5071)**  
-Last updated: 2026-12-08  
-Conversation: [3b6147c2-4941-41a9-bf62-85ab8dc08bde](conversation://3b6147c2-4941-41a9-bf62-85ab8dc08bde)
+Last updated: 2026-12-08
 
 ## 1. Goal
 

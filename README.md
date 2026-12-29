@@ -43,7 +43,7 @@ Buzz ships a dedicated plugin management CLI called `buzzodz` (from `crates/plug
 Install the **release** `buzzodz` binary so it defaults to your installed Buzz Desktop profile (`~/Library/Application Support/xyz.block.buzz.desktop`):
 
 ```sh
-cargo install --path /Users/mike/Projects/agents/buzz-app/crates/plugin-manager --bin buzzodz
+cargo install --path /path/to/buzz-app/crates/plugin-manager --bin buzzodz
 ```
 
 Or from GitHub if you don't have `buzz-app` cloned locally:
@@ -57,12 +57,13 @@ cargo install --git https://github.com/block/buzz-app buzzodz-plugins --bin buzz
 ### 2. Build, Install, and Enable the Plugin via CLI
 
 ```sh
-cd /Users/mike/Projects/agents/buzz-iloveitaly-antigravity
+git clone https://github.com/iloveitaly/buzz-iloveitaly-antigravity.git
+cd buzz-iloveitaly-antigravity
 pnpm install
 pnpm run build
 
 # Install the plugin folder (new plugins start disabled by default)
-buzzodz plugin install /Users/mike/Projects/agents/buzz-iloveitaly-antigravity
+buzzodz plugin install .
 
 # Enable it
 buzzodz plugin enable com.iloveitaly.antigravity
@@ -91,9 +92,9 @@ buzzodz plugin list
 
 ### GUI Fallback (without `buzzodz`)
 
-1. Run `pnpm install && pnpm run build` in `/Users/mike/Projects/agents/buzz-iloveitaly-antigravity`.
+1. Run `pnpm install && pnpm run build` in your cloned `buzz-iloveitaly-antigravity` directory.
 2. Open **Buzz Desktop → Settings → Plugins → Manage plugins → Add → Browse**.
-3. Select `/Users/mike/Projects/agents/buzz-iloveitaly-antigravity` and click **Install**, then enable **Antigravity**.
+3. Select your cloned `buzz-iloveitaly-antigravity` directory and click **Install**, then enable **Antigravity**.
 
 ---
 
