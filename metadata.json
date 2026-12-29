@@ -1,0 +1,14 @@
+{
+  "description": "Run local Google Antigravity (agy acp) agents inside Block Buzz Desktop with per-agent workspaces and AGENTS.md.",
+  "homepage": "https://github.com/iloveitaly/buzz-iloveitaly-antigravity",
+  "keywords": [
+    "buzz",
+    "buzz-plugin",
+    "antigravity",
+    "coding-agents",
+    "gemini",
+    "acp",
+    "agents-md",
+    "typescript"
+  ]
+}
